@@ -70,16 +70,28 @@ class _HomeScreenState extends State<HomeScreen> {
   static final List<DestinationModel> _auraDestinations =
       destinations.where((d) => _auraCities.contains(d.city)).toList();
 
+  /// Latest trip load started; an older load's answer is ignored.
+  int _loadSeq = 0;
+
   @override
   void initState() {
     super.initState();
     _loadTrips();
+    // Phase 4 / M2: trip changes made anywhere reload Home quietly. Tab
+    // switches alone never reload.
+    TripService.tripChanges.addListener(_onTripsChanged);
   }
 
   @override
   void dispose() {
+    TripService.tripChanges.removeListener(_onTripsChanged);
     _command.dispose();
     super.dispose();
+  }
+
+  void _onTripsChanged() {
+    if (!mounted) return;
+    _loadTrips(quiet: true);
   }
 
   /// The next trip that has not ended yet (earliest start first).
@@ -130,26 +142,39 @@ class _HomeScreenState extends State<HomeScreen> {
     _openPlanner(destination);
   }
 
-  Future<void> _loadTrips() async {
+  /// Loads the trips. A [quiet] load (after a trip change elsewhere) keeps
+  /// the current trips on screen and keeps them if the reload fails or
+  /// only offline data is available. If a visible load is still running, a
+  /// quiet load takes over its role and stays visible.
+  Future<void> _loadTrips({bool quiet = false}) async {
     if (!mounted) return;
 
-    setState(() {
-      _isLoadingTrips = true;
-      _tripError = null;
-    });
+    final seq = ++_loadSeq;
+    final silent = quiet && !_isLoadingTrips;
+
+    if (!silent) {
+      setState(() {
+        _isLoadingTrips = true;
+        _tripError = null;
+      });
+    }
 
     try {
       final trips = await _tripService.getTrips();
 
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
+
+      // Offline fallback data can be older than what is on screen.
+      if (silent && TripService.isOffline) return;
 
       setState(() {
         _trips = trips;
         _isLoadingTrips = false;
+        _tripError = null;
       });
       _loadHeroWeather();
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq || silent) return;
 
       setState(() {
         _isLoadingTrips = false;

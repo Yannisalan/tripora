@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../core/auth/signed_in_gate.dart';
 import '../core/design/glass/glass_background.dart';
 import '../core/theme/app_theme.dart';
 import '../core/utils/logger.dart';
@@ -149,7 +150,13 @@ class AppRoutes {
           prefill = Map<String, dynamic>.from(arguments);
         }
 
-        return CheckFlightPricesScreen(prefill: prefill);
+        return SignedInGate(
+          route: checkFlightPrices,
+          routeArguments: prefill,
+          titleKey: 'gate.flightsSignInRequired',
+          icon: Icons.flight_takeoff_rounded,
+          child: CheckFlightPricesScreen(prefill: prefill),
+        );
       },
 
       // Flight search is open to all logged-in users.
@@ -161,8 +168,17 @@ class AppRoutes {
           prefill = Map<String, dynamic>.from(arguments);
         }
 
+        // A guest who reaches this route in-app sees a sign-in prompt and
+        // continues here, with the same prefill, after login. Deep links and
+        // page refreshes are sent to Login first (LoginGate.isProtected).
         return GlassBackground(
-          child: FlightSearchScreen(prefill: prefill),
+          child: SignedInGate(
+            route: travelFlights,
+            routeArguments: prefill,
+            titleKey: 'gate.flightsSignInRequired',
+            icon: Icons.flight_takeoff_rounded,
+            child: FlightSearchScreen(prefill: prefill),
+          ),
         );
       },
     };

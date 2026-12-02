@@ -1,38 +1,24 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart'
+    show Listenable, ValueNotifier, debugPrint, visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/config/app_config.dart';
+import '../core/network/ai_error.dart';
 import '../core/network/api_client.dart';
 import '../trip_reminder.dart';
 import '../core/preferences/app_preferences.dart';
 import '../models/trip_model.dart';
+import 'notification_service.dart';
+import 'weather_service.dart';
 
-/// Thrown when the backend reports the AI is busy (HTTP 503 `ai_busy`) or
-/// the generate request exceeded the client timeout. The planner turns this
-/// into a friendly, localized "the AI is busy" message instead of a raw
-/// technical error.
-class AiBusyException implements Exception {
-  const AiBusyException([this.message = 'The AI is busy right now.']);
-
-  final String message;
-
-  @override
-  String toString() => message;
-}
-
-/// Throws [AiBusyException] when the backend answered HTTP 503 `ai_busy`
-/// (the AI provider stayed rate limited or unavailable). Shared by every
-/// AI-backed call so the UI can show the localized "AI is busy" message
-/// instead of the backend's English text.
-void _throwIfAiBusy(int statusCode, Object? decoded) {
-  if (statusCode == 503 && decoded is Map && decoded['error'] == 'ai_busy') {
-    throw const AiBusyException();
-  }
-}
+// AiBusyException moved to core/network/ai_error.dart; re-exported so
+// existing `import 'trip_service.dart'` users keep compiling.
+export '../core/network/ai_error.dart'
+    show AiBusyException, AiRequestException, AiErrorKind;
 
 /// Adapts TripModel to the TripLike interface TripReminderScheduler
 /// expects. If your TripModel's field names differ from `destination`,
@@ -56,6 +42,32 @@ class _TripModelReminderAdapter implements TripLike {
   DateTime get endDate => _trip.endDate;
 }
 
+/// The reminder operations [TripService] performs. Tests replace
+/// [TripService.reminderOps] with a fake so the notification plugin is
+/// never called. Timing, wording and ids stay in [TripReminderScheduler].
+class TripReminderOps {
+  const TripReminderOps();
+
+  Future<void> scheduleForTrip(TripLike trip) =>
+      TripReminderScheduler.scheduleForTrip(trip);
+
+  Future<void> cancelForTripId(String tripId) =>
+      TripReminderScheduler.cancelForTripId(tripId);
+
+  /// Cancels every pending local notification of the app.
+  ///
+  /// ASSUMPTION: trip reminders are Tripora's only local notifications
+  /// (NotificationService has a single 'trip_reminders' channel). If
+  /// another notification type is ever added, this must filter by id or
+  /// payload instead.
+  Future<void> cancelAllPending() async {
+    final pending = await NotificationService.instance.pending();
+    if (pending.isEmpty) return;
+    await NotificationService.instance
+        .cancelAll([for (final request in pending) request.id]);
+  }
+}
+
 class TripService {
   static const String baseUrl = AppConfig.apiBaseUrl;
 
@@ -64,15 +76,92 @@ class TripService {
   /// screens to show an offline banner and force read-only mode.
   static bool isOffline = false;
 
+  // ------------------------------------------------------------
+  // TRIP CHANGE SIGNALS (Phase 4 / M2)
+  // ------------------------------------------------------------
+
+  /// Bumped once after every write the backend CONFIRMED: generate,
+  /// update, regenerate, swap, delete. Never for reads or failures. Home
+  /// and My Trips listen and reload their lists quietly.
+  static final ValueNotifier<int> tripsRevision = ValueNotifier<int>(0);
+
+  /// Bumped when a write ended without a usable answer (client timeout,
+  /// network failure, gateway 502/504): the backend may or may not have
+  /// saved it. Listeners do one quiet read so the lists match the server.
+  /// Nothing is retried and nothing claims the write failed.
+  static final ValueNotifier<int> tripsResync = ValueNotifier<int>(0);
+
+  /// Session generation (P1 account isolation). Bumped synchronously by
+  /// [clearOfflineCache], which runs on logout, forced logout and account
+  /// deletion. A request records the value when it starts; if it has
+  /// changed by the time an answer arrives, the answer belongs to an
+  /// earlier session and is dropped: it is not returned, does not change
+  /// [isOffline], and is never written to the offline cache.
+  static int _sessionEpoch = 0;
+
+  /// Either signal, for screens that react to both the same way.
+  static final Listenable tripChanges =
+      Listenable.merge([tripsRevision, tripsResync]);
+
+  /// Counts both signals. A shared getTrips() request is only reused by
+  /// callers that arrive before the next change, so a read requested after
+  /// a change never receives data fetched before it.
+  static int _changeCount = 0;
+
+  static void _markTripsChanged() {
+    _changeCount++;
+    tripsRevision.value++;
+  }
+
+  static void _requestTripsResync() {
+    _changeCount++;
+    tripsResync.value++;
+  }
+
+  /// Runs a write and, when it ends without a definite server answer,
+  /// asks listeners to re-read. The error is rethrown unchanged.
+  static Future<T> _resyncIfOutcomeUnknown<T>(Future<T> write) async {
+    try {
+      return await write;
+    } catch (error) {
+      if (_outcomeUnknown(error)) _requestTripsResync();
+      rethrow;
+    }
+  }
+
+  /// The request may have reached the backend, but no answer came back.
+  static bool _outcomeUnknown(Object error) {
+    if (error is AiRequestException) {
+      return error.kind == AiErrorKind.timeout ||
+          error.kind == AiErrorKind.network ||
+          error.statusCode == 502 ||
+          error.statusCode == 504;
+    }
+    return error is TimeoutException || isNetworkFailure(error);
+  }
+
   static const String _tripsCacheKey = 'tripora.offline_trips_v1';
   static const String _tripCacheKeyPrefix = 'tripora.offline_trip_';
 
-  /// Max time to wait for the backend's generate-trip call. That endpoint
-  /// runs the full AI itinerary generation inline, so this is generous
-  /// enough to not kill a legitimate slow generation, yet bounded so the
-  /// planner's non-dismissible generation overlay can never hang forever
-  /// waiting on a dead connection.
-  static const Duration generateRequestTimeout = Duration(seconds: 60);
+  /// One client timeout for every AI-backed trip request: generate,
+  /// regenerate, swap and edit (a date change rebuilds the itinerary).
+  ///
+  /// Backend budgets (backend/services/itinerary_service.py):
+  /// - generate / regenerate / date edit: GENERATION_BUDGET_SECONDS = 50,
+  ///   which also covers the weather lookup.
+  /// - swap: SWAP_BUDGET_SECONDS = 25 for the AI only. The weather lookup
+  ///   (up to ~18 s uncached) and the cost conversion run outside it.
+  ///
+  /// Worst cases are therefore about 50-58 s. 60 s leaves the backend room
+  /// to answer first, and a shorter swap-only value could cut off a
+  /// legitimate swap whose weather is not cached.
+  ///
+  /// A timeout only stops waiting. The backend may still finish and save,
+  /// so the request is never retried automatically.
+  static const Duration aiRequestTimeout = Duration(seconds: 60);
+
+  /// Kept for existing callers and tests; same value as [aiRequestTimeout].
+  static const Duration generateRequestTimeout = aiRequestTimeout;
 
   void _debugLog(String message) {
     assert(() {
@@ -85,28 +174,76 @@ class TripService {
   /// Wrapped in try/catch so a notification-scheduling failure (e.g.
   /// permission denied, platform channel error) never breaks the
   /// underlying trip fetch/update/delete flow.
-  Future<void> _scheduleReminders(TripModel trip) async {
+  /// Schedules [trip]'s reminders for the session generation [epoch] (the
+  /// value of [_sessionEpoch] when the operation started).
+  ///
+  /// - Skipped when the session has already changed (a late answer).
+  /// - Runs one at a time ([_reminderQueue]), so an older operation always
+  ///   finishes, including its clean-up below, before a newer one for the
+  ///   same trip starts.
+  /// - Scheduling can wait for the permission prompt; if the session ended
+  ///   meanwhile, the reminders just created for this trip are cancelled
+  ///   again, so a logout can never be outlived.
+  Future<void> _scheduleReminders(TripModel trip, int epoch) {
     if (trip.id == null) {
       // No server-assigned id yet — nothing stable to key reminders on.
       // This shouldn't happen for trips returned by update/regenerate/get,
       // since those always come back from the backend with an id, but
       // guarding here avoids silently scheduling under a bogus "null" key.
       _debugLog('TripService: skipped scheduling, trip has no id yet');
-      return;
+      return Future<void>.value();
     }
 
+    final run = _reminderQueue.then((_) => _scheduleRemindersNow(trip, epoch));
+    _reminderQueue = run;
+    return run;
+  }
+
+  /// Serializes reminder scheduling. Each step never throws.
+  static Future<void> _reminderQueue = Future<void>.value();
+
+  /// Replaceable in tests; production uses the notification plugin.
+  @visibleForTesting
+  static TripReminderOps reminderOps = const TripReminderOps();
+
+  Future<void> _scheduleRemindersNow(TripModel trip, int epoch) async {
+    if (epoch != _sessionEpoch) return;
+
     try {
-      await TripReminderScheduler.scheduleForTrip(
-        _TripModelReminderAdapter(trip),
-      );
+      await reminderOps.scheduleForTrip(_TripModelReminderAdapter(trip));
     } catch (e) {
       _debugLog('TripService: failed to schedule reminders for trip: $e');
     }
+
+    // The session ended while scheduling (e.g. during the permission
+    // prompt). The logout's cancel-all may have run before these were
+    // created, so remove them here.
+    if (epoch != _sessionEpoch) {
+      try {
+        await reminderOps.cancelForTripId(trip.id!.toString());
+      } catch (e) {
+        _debugLog('TripService: failed to cancel stale reminders: $e');
+      }
+    }
+  }
+
+  /// Tells WeatherService the destination and dates the backend confirmed
+  /// for [trip]; a change invalidates only that trip's cached forecast
+  /// (Phase 4 / P2). Called only with server-confirmed trips.
+  static void _noteWeatherInputs(TripModel trip) {
+    final id = trip.id;
+    if (id == null) return;
+    WeatherService.noteTripDetails(
+      id,
+      destination: trip.destination,
+      startDate: trip.startDate,
+      endDate: trip.endDate,
+    );
   }
 
   Future<void> _cancelReminders(int tripId) async {
     try {
-      await TripReminderScheduler.cancelForTripId(tripId.toString());
+      await reminderOps.cancelForTripId(tripId.toString());
     } catch (e) {
       _debugLog('TripService: failed to cancel reminders for trip: $e');
     }
@@ -132,15 +269,18 @@ class TripService {
     );
   }
 
-  Future<void> _saveTripsCache(List<TripModel> trips) async {
+  Future<void> _saveTripsCache(List<TripModel> trips, int epoch) async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      // Checked right before every write: a logout in between stops it.
+      if (epoch != _sessionEpoch) return;
       await prefs.setString(_tripsCacheKey, _serializeTrips(trips));
 
       // Mirror each trip into its single-trip cache slot so a fresh trip
       // details view works offline even when only the list was fetched.
       for (final trip in trips) {
         if (trip.id != null) {
+          if (epoch != _sessionEpoch) return;
           await prefs.setString(
             '$_tripCacheKeyPrefix${trip.id}',
             jsonEncode(trip.toDetailMap()),
@@ -216,6 +356,23 @@ class TripService {
   /// logout, account deletion, and forced logged-out redirects so a new
   /// session never starts from another user's leftover data.
   static Future<void> clearOfflineCache() async {
+    // Before any await: from here on no earlier request can deliver a
+    // result or write to the cache, and the next getTrips() starts its own
+    // request instead of joining the old session's one.
+    _sessionEpoch++;
+    _tripsInFlight = null;
+    _tripsInFlightChange = -1;
+
+    // The ended session's reminders must not fire after it (they show the
+    // destination and dates). A failure never stops the rest of the
+    // clean-up. A schedule still running cancels its own reminders when it
+    // sees the new epoch (_scheduleRemindersNow).
+    try {
+      await reminderOps.cancelAllPending();
+    } catch (e) {
+      debugPrint('TripService: failed to cancel reminders: $e');
+    }
+
     try {
       final prefs = await SharedPreferences.getInstance();
 
@@ -233,21 +390,17 @@ class TripService {
     }
   }
 
+  /// Throws [TripSessionChangedException] when [epoch] is from an earlier
+  /// session (see [_sessionEpoch]).
+  static void _throwIfSessionChanged(int epoch) {
+    if (epoch != _sessionEpoch) throw const TripSessionChangedException();
+  }
+
   /// Distinguishes "the backend could not be reached" from real HTTP
   /// responses. Web-safe: type names are matched from the error string so
   /// no dart:io import is needed.
-  bool _isNetworkError(Object error) {
-    final message = error.toString();
-
-    return error is http.ClientException ||
-        error is TimeoutException ||
-        message.contains('SocketException') ||
-        message.contains('HandshakeException') ||
-        message.contains('Failed host lookup') ||
-        message.contains('Connection reset') ||
-        message.contains('Connection refused') ||
-        message.toLowerCase().contains('unable to reach host');
-  }
+  bool _isNetworkError(Object error) =>
+      error is TimeoutException || isNetworkFailure(error);
 
   // ============================================================
   // DECODE RESPONSE
@@ -271,26 +424,20 @@ class TripService {
   // ============================================================
 
   Future<Map<String, dynamic>> generateTrip(TripModel trip) async {
+    final epoch = _sessionEpoch;
     final body = Map<String, dynamic>.from(trip.toJson())
       ..['preferredLanguage'] = AppPreferences.instance.language
       ..['preferredCurrency'] = AppPreferences.instance.currency;
 
-    final http.Response response;
-
-    try {
-      response = await ApiClient.instance
-          .post(
-            Uri.parse('$baseUrl/api/trips/generate'),
-            body: jsonEncode(body),
-          )
-          .timeout(generateRequestTimeout);
-    } on TimeoutException {
-      _debugLog(
-        'TripService: generateTrip timed out after '
-        '${generateRequestTimeout.inSeconds}s',
-      );
-      throw const AiBusyException();
-    }
+    // A client timeout is reported as AiErrorKind.timeout, not as "AI
+    // busy": the backend may simply be unreachable or slow.
+    final http.Response response = await _resyncIfOutcomeUnknown(sendAiRequest(
+      () => ApiClient.instance.post(
+        Uri.parse('$baseUrl/api/trips/generate'),
+        body: jsonEncode(body),
+      ),
+      timeout: aiRequestTimeout,
+    ));
 
     final decoded = _decodeResponse(response);
 
@@ -302,37 +449,21 @@ class TripService {
     _debugLog('====================================');
 
     // ----------------------------------------------------------
-    // UNAUTHORIZED
+    // ANY FAILURE (401 / ai_busy / 429 / 4xx / 5xx)
     // ----------------------------------------------------------
 
-    if (response.statusCode == 401) {
-      // ApiClient already tried to renew the session; reaching here means
-      // it could not, so just surface a retryable auth error.
-      throw Exception('Your session has expired. Please log in again.');
-    }
-
-    // ----------------------------------------------------------
-    // AI BUSY
-    // ----------------------------------------------------------
-
-    if (response.statusCode == 503 &&
-        decoded is Map &&
-        decoded['error'] == 'ai_busy') {
-      throw const AiBusyException();
-    }
-
-    // ----------------------------------------------------------
-    // SERVER ERROR
-    // ----------------------------------------------------------
-
+    // Classified centrally; see core/network/ai_error.dart. ApiClient never
+    // replays this POST after a token refresh, so a 401 here is reported as
+    // "try again" while the session still exists.
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (decoded is Map) {
-        throw Exception(
-          decoded['message']?.toString() ?? 'Failed to generate trip.',
-        );
-      }
+      await throwAiFailure(response, decoded);
+    }
 
-      throw Exception('Failed to generate trip.');
+    if (decoded is! Map<String, dynamic>) {
+      throw const AiRequestException(
+        AiErrorKind.unexpected,
+        debugMessage: 'Failed to generate trip.',
+      );
     }
 
     // This endpoint returns a raw decoded map rather than a TripModel
@@ -340,18 +471,17 @@ class TripService {
     // the created trip here and resync its reminders right away —
     // otherwise a trip created from the planner would carry no
     // notifications until the next getTrips()/getTrip() lands.
-    if (decoded is Map && decoded['success'] == true) {
+    if (decoded['success'] == true) {
       final trip = decoded['trip'];
 
       if (trip is Map) {
-        unawaited(
-          _scheduleReminders(
-            TripModel.fromJson(
-              Map<String, dynamic>.from(trip),
-            ),
-          ),
-        );
+        final created = TripModel.fromJson(Map<String, dynamic>.from(trip));
+        unawaited(_scheduleReminders(created, epoch));
+        _noteWeatherInputs(created);
       }
+
+      // Confirmed created: lists elsewhere are now out of date.
+      _markTripsChanged();
     }
 
     return decoded;
@@ -366,10 +496,14 @@ class TripService {
     required int tripId,
     required TripModel trip,
   }) async {
-    final response = await ApiClient.instance.patch(
-      Uri.parse('$baseUrl/api/trips/$tripId'),
-      body: jsonEncode(trip.toJson()),
-    );
+    final epoch = _sessionEpoch;
+    final response = await _resyncIfOutcomeUnknown(sendAiRequest(
+      () => ApiClient.instance.patch(
+        Uri.parse('$baseUrl/api/trips/$tripId'),
+        body: jsonEncode(trip.toJson()),
+      ),
+      timeout: aiRequestTimeout,
+    ));
 
     final decoded = _decodeResponse(response);
 
@@ -380,48 +514,42 @@ class TripService {
     _debugLog(response.body);
     _debugLog('====================================');
 
-    if (response.statusCode == 401) {
-      // ApiClient already tried to renew the session; reaching here means
-      // it could not, so just surface a retryable auth error.
-      throw Exception('Your session has expired. Please log in again.');
-    }
-
-    if (response.statusCode == 404) {
-      throw Exception('Trip not found.');
-    }
-
-    _throwIfAiBusy(response.statusCode, decoded);
-
+    // 401 / 404 / ai_busy / 429 / other 4xx / 5xx: classified centrally
+    // (core/network/ai_error.dart) so no backend text reaches the UI.
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (decoded is Map) {
-        throw Exception(
-          decoded['message']?.toString() ?? 'Failed to update trip.',
-        );
-      }
-
-      throw Exception('Failed to update trip.');
+      await throwAiFailure(response, decoded);
     }
 
     if (decoded is! Map<String, dynamic> || decoded['success'] != true) {
-      throw Exception('Failed to update trip.');
+      throw const AiRequestException(
+        AiErrorKind.unexpected,
+        debugMessage: 'Failed to update trip.',
+      );
     }
 
     final updatedTrip = decoded['trip'];
 
     if (updatedTrip is! Map) {
-      throw Exception('Backend response does not contain a valid trip.');
+      throw const AiRequestException(
+        AiErrorKind.unexpected,
+        debugMessage: 'Backend response does not contain a valid trip.',
+      );
     }
 
     final parsed = TripModel.fromJson(Map<String, dynamic>.from(updatedTrip));
 
     // Dates may have changed (or the trip may have just been confirmed),
     // so reschedule reminders against the latest start/end dates.
-    unawaited(_scheduleReminders(parsed));
+    unawaited(_scheduleReminders(parsed, epoch));
 
     // A server write confirmed we are online — freshen the local cache so
     // an offline view later shows this latest version.
     isOffline = false;
-    unawaited(_saveTripCache(parsed));
+    unawaited(_saveTripCache(parsed, epoch));
+    _noteWeatherInputs(parsed);
+
+    // Confirmed saved: lists elsewhere are now out of date.
+    _markTripsChanged();
 
     return parsed;
   }
@@ -432,9 +560,13 @@ class TripService {
   // ============================================================
 
   Future<TripModel> regenerateItinerary(int tripId) async {
-    final response = await ApiClient.instance.post(
-      Uri.parse('$baseUrl/api/trips/$tripId/regenerate'),
-    );
+    final epoch = _sessionEpoch;
+    final response = await _resyncIfOutcomeUnknown(sendAiRequest(
+      () => ApiClient.instance.post(
+        Uri.parse('$baseUrl/api/trips/$tripId/regenerate'),
+      ),
+      timeout: aiRequestTimeout,
+    ));
 
     final decoded = _decodeResponse(response);
 
@@ -445,36 +577,26 @@ class TripService {
     _debugLog(response.body);
     _debugLog('====================================');
 
-    if (response.statusCode == 401) {
-      // ApiClient already tried to renew the session; reaching here means
-      // it could not, so just surface a retryable auth error.
-      throw Exception('Your session has expired. Please log in again.');
-    }
-
-    if (response.statusCode == 404) {
-      throw Exception('Trip not found.');
-    }
-
-    _throwIfAiBusy(response.statusCode, decoded);
-
+    // 401 / 404 / ai_busy / 429 / other 4xx / 5xx: classified centrally
+    // (core/network/ai_error.dart) so no backend text reaches the UI.
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (decoded is Map) {
-        throw Exception(
-          decoded['message']?.toString() ?? 'Failed to regenerate itinerary.',
-        );
-      }
-
-      throw Exception('Failed to regenerate itinerary.');
+      await throwAiFailure(response, decoded);
     }
 
     if (decoded is! Map<String, dynamic> || decoded['success'] != true) {
-      throw Exception('Failed to regenerate itinerary.');
+      throw const AiRequestException(
+        AiErrorKind.unexpected,
+        debugMessage: 'Failed to regenerate itinerary.',
+      );
     }
 
     final updatedTrip = decoded['trip'];
 
     if (updatedTrip is! Map) {
-      throw Exception('Backend response does not contain a valid trip.');
+      throw const AiRequestException(
+        AiErrorKind.unexpected,
+        debugMessage: 'Backend response does not contain a valid trip.',
+      );
     }
 
     final parsed = TripModel.fromJson(Map<String, dynamic>.from(updatedTrip));
@@ -482,10 +604,14 @@ class TripService {
     // Itinerary content changed but dates are unlikely to — rescheduling
     // is still cheap (cancel + re-add 3 local notifications) and keeps
     // this correct even if regeneration ever touches dates later.
-    unawaited(_scheduleReminders(parsed));
+    unawaited(_scheduleReminders(parsed, epoch));
 
     isOffline = false;
-    unawaited(_saveTripCache(parsed));
+    unawaited(_saveTripCache(parsed, epoch));
+    _noteWeatherInputs(parsed);
+
+    // Confirmed saved: lists elsewhere are now out of date.
+    _markTripsChanged();
 
     return parsed;
   }
@@ -500,10 +626,14 @@ class TripService {
     required int day,
     required String time,
   }) async {
-    final response = await ApiClient.instance.post(
-      Uri.parse('$baseUrl/api/trips/$tripId/swap-activity'),
-      body: jsonEncode({'day': day, 'time': time}),
-    );
+    final epoch = _sessionEpoch;
+    final response = await _resyncIfOutcomeUnknown(sendAiRequest(
+      () => ApiClient.instance.post(
+        Uri.parse('$baseUrl/api/trips/$tripId/swap-activity'),
+        body: jsonEncode({'day': day, 'time': time}),
+      ),
+      timeout: aiRequestTimeout,
+    ));
 
     final decoded = _decodeResponse(response);
 
@@ -514,36 +644,26 @@ class TripService {
     _debugLog(response.body);
     _debugLog('====================================');
 
-    if (response.statusCode == 401) {
-      // ApiClient already tried to renew the session; reaching here means
-      // it could not, so just surface a retryable auth error.
-      throw Exception('Your session has expired. Please log in again.');
-    }
-
-    if (response.statusCode == 404) {
-      throw Exception('Trip not found.');
-    }
-
-    _throwIfAiBusy(response.statusCode, decoded);
-
+    // 401 / 404 / ai_busy / 429 / other 4xx / 5xx: classified centrally
+    // (core/network/ai_error.dart) so no backend text reaches the UI.
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (decoded is Map) {
-        throw Exception(
-          decoded['message']?.toString() ?? 'Failed to swap activity.',
-        );
-      }
-
-      throw Exception('Failed to swap activity.');
+      await throwAiFailure(response, decoded);
     }
 
     if (decoded is! Map<String, dynamic> || decoded['success'] != true) {
-      throw Exception('Failed to swap activity.');
+      throw const AiRequestException(
+        AiErrorKind.unexpected,
+        debugMessage: 'Failed to swap activity.',
+      );
     }
 
     final updatedTrip = decoded['trip'];
 
     if (updatedTrip is! Map) {
-      throw Exception('Backend response does not contain a valid trip.');
+      throw const AiRequestException(
+        AiErrorKind.unexpected,
+        debugMessage: 'Backend response does not contain a valid trip.',
+      );
     }
 
     final parsed = TripModel.fromJson(Map<String, dynamic>.from(updatedTrip));
@@ -551,10 +671,14 @@ class TripService {
     // Itinerary content changed but dates are unlikely to — rescheduling
     // is still cheap (cancel + re-add 3 local notifications) and keeps
     // this correct even if a swap ever touches dates later.
-    unawaited(_scheduleReminders(parsed));
+    unawaited(_scheduleReminders(parsed, epoch));
 
     isOffline = false;
-    unawaited(_saveTripCache(parsed));
+    unawaited(_saveTripCache(parsed, epoch));
+    _noteWeatherInputs(parsed);
+
+    // Confirmed saved: lists elsewhere are now out of date.
+    _markTripsChanged();
 
     return parsed;
   }
@@ -570,14 +694,23 @@ class TripService {
   /// pull-to-refresh - always fetches fresh data.
   static Future<List<TripModel>>? _tripsInFlight;
 
+  /// [_changeCount] when [_tripsInFlight] started.
+  static int _tripsInFlightChange = -1;
+
   Future<List<TripModel>> getTrips() {
     // Each caller gets its own list, so one screen editing its copy (e.g.
     // removing a deleted trip) never changes another screen's data.
+    // A request started before the latest trip change may not include it,
+    // so it is only shared with callers from the same change window.
     final pending = _tripsInFlight;
-    if (pending != null) return pending.then(List<TripModel>.of);
+    if (pending != null && _tripsInFlightChange == _changeCount) {
+      // Same session too: clearOfflineCache() drops _tripsInFlight.
+      return pending.then(List<TripModel>.of);
+    }
 
     final request = _getTripsUnshared();
     _tripsInFlight = request;
+    _tripsInFlightChange = _changeCount;
     request.then<void>((_) {}, onError: (_) {}).whenComplete(() {
       if (identical(_tripsInFlight, request)) _tripsInFlight = null;
     });
@@ -585,11 +718,13 @@ class TripService {
   }
 
   Future<List<TripModel>> _getTripsUnshared() async {
+    final epoch = _sessionEpoch;
     List<TripModel> trips;
 
     try {
-      trips = await _fetchTripsFromNetwork();
+      trips = await _fetchTripsFromNetwork(epoch);
     } catch (error) {
+      _throwIfSessionChanged(epoch);
       // Only fall back to saved data when the backend itself could not
       // be reached. A real HTTP response (401 session, 404/500, validation)
       // is rethrown so screens never render a stale trip as if it were live.
@@ -598,6 +733,7 @@ class TripService {
       }
 
       final cached = await _readTripsCache();
+      _throwIfSessionChanged(epoch);
 
       if (cached.isNotEmpty) {
         isOffline = true;
@@ -607,16 +743,20 @@ class TripService {
       rethrow;
     }
 
+    // An answer for an earlier session: never returned, never cached.
+    _throwIfSessionChanged(epoch);
+
     isOffline = false;
 
     // Save the fresh list before returning so the next offline launch has
     // the latest version of every trip.
-    unawaited(_saveTripsCache(trips));
+    unawaited(_saveTripsCache(trips, epoch));
+    trips.forEach(_noteWeatherInputs);
 
     return trips;
   }
 
-  Future<List<TripModel>> _fetchTripsFromNetwork() async {
+  Future<List<TripModel>> _fetchTripsFromNetwork(int epoch) async {
     final response = await ApiClient.instance.get(
       Uri.parse('$baseUrl/api/trips'),
     );
@@ -708,7 +848,7 @@ class TripService {
     // new device — and it's all local, no network cost, so looping
     // over a typical trip list is cheap.
     for (final trip in parsedTrips) {
-      unawaited(_scheduleReminders(trip));
+      unawaited(_scheduleReminders(trip, epoch));
     }
 
     return parsedTrips;
@@ -720,16 +860,19 @@ class TripService {
   // ============================================================
 
   Future<TripModel> getTrip(int tripId) async {
+    final epoch = _sessionEpoch;
     TripModel trip;
 
     try {
-      trip = await _fetchTripFromNetwork(tripId);
+      trip = await _fetchTripFromNetwork(tripId, epoch);
     } catch (error) {
+      _throwIfSessionChanged(epoch);
       if (!_isNetworkError(error)) {
         rethrow;
       }
 
       final cached = await _readTripCache(tripId);
+      _throwIfSessionChanged(epoch);
 
       if (cached != null) {
         isOffline = true;
@@ -739,14 +882,17 @@ class TripService {
       rethrow;
     }
 
+    _throwIfSessionChanged(epoch);
+
     isOffline = false;
 
-    unawaited(_saveTripCache(trip));
+    unawaited(_saveTripCache(trip, epoch));
+    _noteWeatherInputs(trip);
 
     return trip;
   }
 
-  Future<TripModel> _fetchTripFromNetwork(int tripId) async {
+  Future<TripModel> _fetchTripFromNetwork(int tripId, int epoch) async {
     final response = await ApiClient.instance.get(
       Uri.parse('$baseUrl/api/trips/$tripId'),
     );
@@ -834,7 +980,7 @@ class TripService {
 
     final parsed = TripModel.fromJson(tripMap);
 
-    unawaited(_scheduleReminders(parsed));
+    unawaited(_scheduleReminders(parsed, epoch));
 
     return parsed;
   }
@@ -845,10 +991,11 @@ class TripService {
 
   /// Saves a single freshly fetched trip into its dedicated cache slot and
   /// merges it into the cached trips list so both views stay consistent.
-  Future<void> _saveTripCache(TripModel trip) async {
+  Future<void> _saveTripCache(TripModel trip, int epoch) async {
     try {
       final prefs = await SharedPreferences.getInstance();
 
+      if (epoch != _sessionEpoch) return;
       await prefs.setString(
         '$_tripCacheKeyPrefix${trip.id}',
         jsonEncode(trip.toDetailMap()),
@@ -871,6 +1018,7 @@ class TripService {
         upserted.add(trip);
       }
 
+      if (epoch != _sessionEpoch) return;
       await prefs.setString(
         _tripsCacheKey,
         _serializeTrips(upserted),
@@ -886,8 +1034,10 @@ class TripService {
   // ============================================================
 
   Future<void> deleteTrip(int tripId) async {
-    final response = await ApiClient.instance.delete(
-      Uri.parse('$baseUrl/api/trips/$tripId'),
+    final response = await _resyncIfOutcomeUnknown(
+      ApiClient.instance.delete(
+        Uri.parse('$baseUrl/api/trips/$tripId'),
+      ),
     );
 
     final decoded = _decodeResponse(response);
@@ -949,6 +1099,9 @@ class TripService {
     // so the user doesn't get notified about a trip they removed.
     await _cancelReminders(tripId);
 
+    // Confirmed deleted: lists elsewhere are now out of date.
+    _markTripsChanged();
+
     // Drop the deleted trip from the offline cache so a later offline
     // launch doesn't resurrect it.
     isOffline = false;
@@ -970,4 +1123,14 @@ class TripService {
       _debugLog('TripService: failed to prune deleted trip from cache: $e');
     }
   }
+}
+
+/// A trip read finished after the session it started in had ended (logout,
+/// forced logout or account deletion). Its data is discarded; the screens
+/// that asked for it are already gone. Never retried.
+class TripSessionChangedException implements Exception {
+  const TripSessionChangedException();
+
+  @override
+  String toString() => 'TripSessionChangedException';
 }

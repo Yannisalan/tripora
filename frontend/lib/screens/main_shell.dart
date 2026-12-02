@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../core/auth/login_gate.dart';
+import '../core/auth/signed_in_gate.dart';
 import '../core/design/glass/glass_background.dart';
 import '../core/design/glass/glass_nav.dart';
 import '../core/design/glass/glass_tokens.dart';
@@ -80,7 +82,15 @@ class _MainShellState extends State<MainShell> {
       // avoid duplicating them.
       HomeScreen(showAppBar: !sideNav),
       const ExploreScreen(),
-      const FlightSearchScreen(),
+      // Guests get a sign-in prompt instead of a search that cannot work
+      // (the flight endpoints require an account). Same LoginGate flow as
+      // My Trips and Profile.
+      const SignedInGate(
+        tabIndex: LoginGate.flightsTab,
+        titleKey: 'gate.flightsSignInRequired',
+        icon: Icons.flight_takeoff_rounded,
+        child: FlightSearchScreen(),
+      ),
       const TripsScreen(),
       const ProfileScreen(),
     ];

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import '../../core/l10n/app_localizations.dart';
+import '../../core/l10n/weather_strings.dart';
 import '../../core/design/glass/glass_background.dart';
 import '../../core/design/glass/glass_surface.dart';
 import '../../core/design/glass/glass_tokens.dart';
@@ -866,34 +867,34 @@ class _TripWeatherScreenState extends State<TripWeatherScreen> {
   ) {
     switch (iconCode) {
       case 'clear':
-        return context.tr('weather.clear');
+        return context.trWeather('weather.clear');
 
       case 'mostly_clear':
-        return context.tr('weather.mostlyClear');
+        return context.trWeather('weather.mostlyClear');
 
       case 'partly_cloudy':
-        return context.tr('weather.partlyCloudy');
+        return context.trWeather('weather.partlyCloudy');
 
       case 'cloudy':
-        return context.tr('weather.cloudy');
+        return context.trWeather('weather.cloudy');
 
       case 'fog':
-        return context.tr('weather.fog');
+        return context.trWeather('weather.fog');
 
       case 'drizzle':
-        return context.tr('weather.drizzle');
+        return context.trWeather('weather.drizzle');
 
       case 'rain':
-        return context.tr('weather.rain');
+        return context.trWeather('weather.rain');
 
       case 'freezing_rain':
-        return context.tr('weather.freezingRain');
+        return context.trWeather('weather.freezingRain');
 
       case 'snow':
-        return context.tr('weather.snow');
+        return context.trWeather('weather.snow');
 
       case 'thunderstorm':
-        return context.tr('weather.thunderstorm');
+        return context.trWeather('weather.thunderstorm');
 
       default:
         return fallback;

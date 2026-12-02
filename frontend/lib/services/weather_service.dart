@@ -34,6 +34,49 @@ class WeatherService {
   /// issuing a parallel backend request.
   static final Map<int, Future<Map<String, dynamic>>> _inflight = {};
 
+  /// The destination and dates each trip's forecast depends on, as last
+  /// confirmed by the backend (see [noteTripDetails]).
+  static final Map<int, String> _tripInputs = {};
+
+  /// Bumped by [invalidate]. A request records it when it starts and only
+  /// caches its answer if it is unchanged, so a response for the old trip
+  /// details can never replace or outlive the invalidation.
+  static final Map<int, int> _generation = {};
+
+  // ----------------------------------------------------------
+  // INVALIDATION (Phase 4 / P2)
+  // ----------------------------------------------------------
+
+  /// Records the destination and dates the backend confirmed for a trip
+  /// (TripService calls this after a successful read or write). When they
+  /// differ from the previously recorded ones, that trip's forecast is
+  /// invalidated. Other trips, and trips whose details did not change, keep
+  /// their cache. The first record for a trip only stores it.
+  static void noteTripDetails(
+    int tripId, {
+    required String destination,
+    required DateTime startDate,
+    required DateTime endDate,
+  }) {
+    final inputs = '${destination.trim()}|${_day(startDate)}|${_day(endDate)}';
+    final previous = _tripInputs[tripId];
+    _tripInputs[tripId] = inputs;
+    if (previous != null && previous != inputs) invalidate(tripId);
+  }
+
+  /// Drops [tripId]'s cached forecast and detaches any request still
+  /// running for it: the next call starts a fresh request, and the old
+  /// one's answer is not cached.
+  static void invalidate(int tripId) {
+    _cache.remove(tripId);
+    _inflight.remove(tripId);
+    _generation[tripId] = (_generation[tripId] ?? 0) + 1;
+  }
+
+  static String _day(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-'
+      '${d.day.toString().padLeft(2, '0')}';
+
   // ----------------------------------------------------------
   // PUBLIC API
   // ----------------------------------------------------------
@@ -72,6 +115,7 @@ class WeatherService {
 
   static Future<Map<String, dynamic>> _fetchFromBackend(int tripId) async {
     final now = DateTime.now();
+    final generation = _generation[tripId] ?? 0;
 
     final uri = Uri.parse('$baseUrl/api/trips/$tripId/weather');
 
@@ -118,7 +162,12 @@ class WeatherService {
 
     final decoded = _decode(response.body);
 
-    _cache[tripId] = _CacheEntry(data: decoded, fetchedAt: now);
+    // Invalidated while this request ran: the answer may describe the old
+    // destination or dates. Its own caller still gets it; it is never
+    // cached, so it cannot overwrite a newer forecast.
+    if ((_generation[tripId] ?? 0) == generation) {
+      _cache[tripId] = _CacheEntry(data: decoded, fetchedAt: now);
+    }
 
     return decoded;
   }

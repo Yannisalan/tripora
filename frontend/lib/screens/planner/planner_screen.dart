@@ -5,6 +5,11 @@ import '../../core/preferences/app_preferences.dart';
 import '../../core/design/glass/glass_background.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/l10n/app_localizations.dart';
+import '../../core/network/ai_error.dart';
+import '../../core/l10n/ai_recovery_strings.dart';
+import '../../core/l10n/ai_loading_strings.dart';
+import '../../widgets/ai_loading.dart';
+import '../../widgets/status_message.dart';
 import '../../data/destinations.dart';
 import '../../widgets/destination_image.dart';
 import '../../core/utils/trip_dates.dart';
@@ -491,21 +496,21 @@ class _PlannerScreenState extends State<PlannerScreen> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(
-            message,
-            style: const TextStyle(
-              fontFamily: 'Manrope',
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-            ),
+        // Icon + spoken status name: errors never rely on colour alone.
+        statusSnackBar(
+          context,
+          kind: isError ? StatusKind.error : StatusKind.info,
+          message: message,
+          textStyle: const TextStyle(
+            fontFamily: 'Manrope',
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
           ),
           backgroundColor: isError
               ? statusColors?.error ??
                   Theme.of(context).colorScheme.error
               : statusColors?.info ??
                   context.appStatus.info,
-          behavior: SnackBarBehavior.floating,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(10),
           ),
@@ -583,6 +588,8 @@ class _PlannerScreenState extends State<PlannerScreen> {
       barrierColor: const Color(0xB3070235),
       builder: (_) {
         return const PopScope(
+          // Non-dismissible: the request cannot be cancelled, so the
+          // dialog closes only when it succeeds, fails or times out.
           canPop: false,
           child: Material(
             type: MaterialType.transparency,
@@ -592,6 +599,12 @@ class _PlannerScreenState extends State<PlannerScreen> {
           ),
         );
       },
+    );
+
+    // Spoken once; the dialog itself is not a live region.
+    AiAnnouncer.announce(
+      context,
+      context.trAiLoading('aiLoading.announceGenerateStart'),
     );
 
     try {
@@ -610,9 +623,9 @@ class _PlannerScreenState extends State<PlannerScreen> {
       }
 
       if (response['success'] != true) {
+        // Never echo the backend's own (English) message.
         _showMessage(
-          response['message']?.toString() ??
-              context.tr('planner.generationFailed'),
+          context.tr('planner.generationFailed'),
           isError: true,
         );
         return;
@@ -637,6 +650,12 @@ class _PlannerScreenState extends State<PlannerScreen> {
 
       HapticFeedback.mediumImpact();
 
+      // No SnackBar marks success here, so announce it once.
+      AiAnnouncer.announce(
+        context,
+        context.trAiLoading('aiLoading.announceGenerateDone'),
+      );
+
       await Navigator.pushNamed(
         context,
         '/itinerary',
@@ -654,23 +673,17 @@ class _PlannerScreenState extends State<PlannerScreen> {
         return;
       }
 
-      if (error is AiBusyException) {
-        _showMessage(
-          context.tr('planner.aiBusy'),
-          isError: true,
-        );
-        return;
-      }
-
-      final String message = error
-          .toString()
-          .replaceFirst('Exception: ', '')
-          .trim();
-
+      // Localized, classified message only (AI busy, rate limit, network,
+      // timeout, session, server, unexpected). Raw exception text can
+      // contain API URLs, so it is never shown.
+      // A client timeout only stops waiting: the backend may still create
+      // the trip, so point the user at My Trips instead of a blind retry.
+      final timedOut = classifyAiError(error) == AiErrorKind.timeout;
       _showMessage(
-        message.isEmpty
-            ? context.tr('planner.generationError')
-            : message,
+        timedOut
+            ? '${context.aiErrorMessage(error)}\n'
+                '${context.trRecovery('recovery.generateTimedOut')}'
+            : context.aiErrorMessage(error),
         isError: true,
       );
     } finally {
@@ -2544,20 +2557,11 @@ class _GenerationDialog
             height: 7,
           ),
 
-          Text(
-            context.tr(
-              'planner.shapingPlan',
-            ),
-            textAlign:
-                TextAlign.center,
-            style:
-                TextStyle(
-              fontFamily:
-                  'Manrope',
-              fontSize: 12,
-              height: 1.45,
-              color:
-                  colors.textMuted,
+          // Honest expectation, plus a reassurance after a longer wait.
+          // No percentage or stages: the spinner stays indeterminate.
+          AiWaitHint(
+            message: context.trAiLoading(
+              'aiLoading.generateHint',
             ),
           ),
 

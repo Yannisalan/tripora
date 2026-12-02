@@ -25,9 +25,14 @@ class LoginGate {
     AppRoutes.trips,
     AppRoutes.profile,
     AppRoutes.itinerary,
+    // Flight search needs an account: the backend endpoints require a
+    // signed-in user, so a guest is sent through Login like the others.
+    AppRoutes.travelFlights,
+    AppRoutes.checkFlightPrices,
   };
 
   /// Shell tab indices for the guarded tabs (see `MainShell._buildPages`).
+  static const int flightsTab = 2;
   static const int tripsTab = 3;
   static const int profileTab = 4;
 
