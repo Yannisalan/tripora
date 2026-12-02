@@ -248,6 +248,20 @@ class AppPreferences extends ChangeNotifier {
     return _usdRates[code];
   }
 
+  /// Whether [convert] can really convert [from] into [to] (default: current
+  /// preference) with the rates loaded now. Read-only: it uses the same
+  /// rate lookup and condition as [convert] and [formatMoney], and changes
+  /// neither. Lets a caller show an unconvertible amount in its own
+  /// currency instead.
+  bool canConvert(String from, {String? to}) {
+    final source = from.toUpperCase();
+    final target = (to ?? _currency).toUpperCase();
+    if (source == target) return true;
+    final fromRate = _usdRateFor(source);
+    final toRate = _usdRateFor(target);
+    return fromRate != null && toRate != null && fromRate > 0;
+  }
+
   /// Converts [value] from [from] currency into [to] (default: current
   /// preference). Returns the original value when no rate data is available.
   double convert(num value, {required String from, String? to}) {

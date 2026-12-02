@@ -2,12 +2,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 
+import '../../core/auth/login_gate.dart';
 import '../../core/l10n/app_localizations.dart';
+import '../../core/l10n/flight_error_strings.dart';
+import '../../core/network/flight_error.dart';
+import '../../routes/app_routes.dart';
+import '../../widgets/status_message.dart';
 import '../../core/design/glass/glass_surface.dart';
 import '../../core/design/glass/glass_tokens.dart';
 import '../../core/preferences/app_preferences.dart';
 import '../../core/theme/app_theme.dart';
+import '../../models/flight_offer.dart';
 import '../../services/duffel_service.dart';
+import '../../widgets/flights/flight_result_card.dart';
+import '../../widgets/flights/flight_results_toolbar.dart';
+import '../../widgets/flights/flight_semantics.dart';
+import '../../widgets/flights/flight_states.dart';
 
 /// Flight search screen (live results, display only).
 class FlightSearchScreen extends StatefulWidget {
@@ -22,6 +32,12 @@ class FlightSearchScreen extends StatefulWidget {
 }
 
 class _FlightSearchScreenState extends State<FlightSearchScreen> {
+  /// The return-date, passenger and cabin controls are hidden because the
+  /// backend validates but does not use them yet (it searches one-way,
+  /// single-adult prices). Their state and itinerary prefill are kept so
+  /// they can be shown again once the backend supports them.
+  static const bool _showUnsupportedControls = false;
+
   final DuffelService _service = DuffelService();
   final _formKey = GlobalKey<FormState>();
 
@@ -68,9 +84,19 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
 
   bool _busy = false;
   bool _searched = false;
+  /// Localized message of the last failed search (never backend text).
   String? _error;
-  List<Map<String, dynamic>> _flights = [];
+
+  /// Kind of the last failure; decides the action (retry / sign in / none).
+  FlightErrorKind? _errorKind;
+  List<FlightOffer> _offers = const [];
   String? _disclaimer;
+  FlightSort _sort = FlightSort.price;
+  bool _directOnly = false;
+
+  /// Identifies the newest search. An answer (or failure) for an older one
+  /// is ignored, so it can never overwrite newer results or state.
+  int _searchSeq = 0;
 
   @override
   void dispose() {
@@ -86,10 +112,19 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
   // ---------------------------------------------------------------------------
 
   Future<void> _search() async {
+    // One request at a time: a second tap while a search runs (e.g. a
+    // double-tapped Retry) never sends another request.
+    if (_busy) return;
     if (!_formKey.currentState!.validate()) return;
+
+    // Drop focus first. Otherwise, when the focused Retry button is
+    // removed, focus falls back to the date field and its text is shown
+    // selected (seen on web), and the mobile keyboard can stay open.
+    FocusManager.instance.primaryFocus?.unfocus();
 
     HapticFeedback.lightImpact();
 
+    final seq = ++_searchSeq;
     setState(() {
       _busy = true;
       _error = null;
@@ -100,40 +135,121 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
         origin: _origin.text.trim().toUpperCase(),
         destination: _destination.text.trim().toUpperCase(),
         departDate: _depart.text.trim(),
-        returnDate: _returnCtrl.text.trim(),
+        // A hidden return date must not be sent: the backend would still
+        // validate it, and the user could not see or fix the error.
+        returnDate:
+            _showUnsupportedControls ? _returnCtrl.text.trim() : null,
         passengers: _passengers,
         cabinClass: _cabin,
       );
 
-      if (!mounted) return;
+      if (!mounted || seq != _searchSeq) return;
 
-      final flights = (results['flights'] is List)
-          ? (results['flights'] as List)
-              .whereType<Map>()
-              .map((e) => Map<String, dynamic>.from(e))
-              .toList()
-          : <Map<String, dynamic>>[];
+      final parsed = FlightSearchResult.parse(results);
 
       setState(() {
-        _flights = flights;
+        _offers = parsed.offers;
         _searched = true;
-        _disclaimer = results['disclaimer']?.toString();
+        _disclaimer = parsed.disclaimer;
         _busy = false;
+        _errorKind = null;
       });
+      _announceResults();
     } catch (e) {
-      _fail(
-        e.toString().replaceFirst('Exception: ', '').trim(),
-      );
+      // Classified centrally (core/network/flight_error.dart). Only the
+      // localized message is shown or announced: never backend text,
+      // HTML pages, URLs or socket/TLS details. A timeout (DuffelService.
+      // flightSearchTimeout) lands here too; it is never retried.
+      if (!mounted || seq != _searchSeq) return;
+      _fail(classifyFlightError(e), context.flightErrorMessage(e));
     }
   }
 
-  void _fail(String message) {
+  void _fail(FlightErrorKind kind, String message) {
     if (!mounted) return;
 
+    // Earlier results (_offers) are kept: if there are any, they stay on
+    // screen under the error.
     setState(() {
       _busy = false;
       _error = message;
+      _errorKind = kind;
     });
+    FlightSemantics.announce(
+      context,
+      context.tr('flights.a11yError', params: {'message': message}),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Screen-reader announcements (one per user-visible change, never per card)
+  // ---------------------------------------------------------------------------
+
+  List<FlightOffer> _visibleOffers() => sortAndFilterFlights(
+        _offers,
+        sort: _sort,
+        directOnly: _directOnly,
+        priceInCommonCurrency: (p) =>
+            AppPreferences.instance.convert(p.amount, from: p.currency),
+      );
+
+  /// What the results list shows now: "3 flights found", "No flights
+  /// found", "No direct flights" or "1 of 3 flights shown".
+  void _announceResults() {
+    final visible = _visibleOffers().length;
+    final String message;
+    if (_offers.isEmpty) {
+      message = context.tr('flights.noFlights');
+    } else if (_directOnly && visible == 0) {
+      message = context.tr('flights.noDirectFlights');
+    } else if (_directOnly && visible != _offers.length) {
+      message = context.tr(
+        'flights.showingOf',
+        params: {'shown': '$visible', 'n': '${_offers.length}'},
+      );
+    } else if (visible == 1) {
+      message = context.tr('flights.a11yFoundOne');
+    } else {
+      message = context.tr(
+        'flights.a11yFoundMany',
+        params: {'n': '$visible'},
+      );
+    }
+    FlightSemantics.announce(context, message);
+  }
+
+  void _setSort(FlightSort value) {
+    if (value == _sort) return;
+    setState(() => _sort = value);
+    FlightSemantics.announce(
+      context,
+      context.tr(
+        'flights.a11ySortedBy',
+        params: {
+          'option': context.tr(
+            value == FlightSort.price
+                ? 'flights.sortPrice'
+                : 'flights.sortDeparture',
+          ),
+        },
+      ),
+    );
+  }
+
+  void _setDirectOnly(bool value) {
+    if (value == _directOnly) return;
+    setState(() => _directOnly = value);
+    if (value) {
+      _announceResults();
+    } else {
+      FlightSemantics.announce(
+        context,
+        context.tr(
+          'flights.a11yShowingAll',
+          params: {'n': '${_offers.length}'},
+        ),
+      );
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -177,7 +293,9 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(
-                  maxWidth: 1280,
+                  // Readable line lengths on desktop; phones and tablets
+                  // are narrower than this, so they are unaffected.
+                  maxWidth: 960,
                 ),
                 child: Form(
                   key: _formKey,
@@ -194,13 +312,24 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
 
                       const SizedBox(height: 28),
 
-                      if (_error != null)
-                        _Banner(
-                          text: _error!,
-                          color: context.appStatus.error,
+                      if (_busy)
+                        const FlightResultsSkeleton()
+                      else if (_error != null && _searched) ...[
+                        // A later search failed: say so, and keep the
+                        // earlier results instead of erasing them.
+                        _buildErrorOverResults(),
+                        const SizedBox(height: 20),
+                        _buildResults(),
+                      ] else if (_error != null)
+                        FlightMessageState(
+                          key: const Key('flight-error-state'),
+                          icon: Icons.cloud_off_rounded,
+                          title: context.tr('flights.searchFailed'),
+                          message: _error!,
+                          actionLabel: _errorActionLabel(),
+                          onAction: _errorAction(),
+                          isError: true,
                         )
-                      else if (_busy)
-                        _buildLoading()
                       else if (_searched)
                         _buildResults(),
                     ],
@@ -211,6 +340,70 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
           );
         },
       ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Search errors
+  // ---------------------------------------------------------------------------
+
+  /// Invalid input: the user corrects the form, so no button. Expired
+  /// session: the existing Login flow. Anything else: search again (only
+  /// when the user taps; never automatically).
+  String? _errorActionLabel() {
+    switch (_errorKind) {
+      case FlightErrorKind.invalidInput:
+        return null;
+      case FlightErrorKind.sessionExpired:
+        return context.tr('home.signIn');
+      default:
+        return context.tr('common.retry');
+    }
+  }
+
+  VoidCallback? _errorAction() {
+    switch (_errorKind) {
+      case FlightErrorKind.invalidInput:
+        return null;
+      case FlightErrorKind.sessionExpired:
+        return _signIn;
+      default:
+        return _search;
+    }
+  }
+
+  void _signIn() {
+    // Same LoginGate flow as every other account feature: back to this
+    // tab, or to this route, after login.
+    final routeName = ModalRoute.of(context)?.settings.name;
+    if (routeName == AppRoutes.travelFlights) {
+      LoginGate.open(
+        context,
+        route: AppRoutes.travelFlights,
+        arguments: widget.prefill,
+      );
+    } else {
+      LoginGate.openTab(context, tabIndex: LoginGate.flightsTab);
+    }
+  }
+
+  Widget _buildErrorOverResults() {
+    final label = _errorActionLabel();
+    final action = _errorAction();
+    return StatusMessage(
+      key: const Key('flight-error-over-results'),
+      kind: StatusKind.error,
+      title: context.tr('flights.searchFailed'),
+      message:
+          '${_error!}\n${context.trFlightError('flightError.previousResults')}',
+      actions: [
+        if (label != null && action != null)
+          TextButton(
+            key: const Key('flight-error-over-results-action'),
+            onPressed: action,
+            child: Text(label),
+          ),
+      ],
     );
   }
 
@@ -401,7 +594,18 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
 
           const SizedBox(height: 14),
 
-          if (isMobile) ...[
+          if (!_showUnsupportedControls)
+            _buildDateField(
+              controller: _depart,
+              label: context.tr('flights.departDate'),
+              icon: Icons.calendar_today_outlined,
+              onTap: _pickDepart,
+              validator: (v) =>
+                  (v == null || v.trim().isEmpty)
+                      ? context.tr('flights.required')
+                      : null,
+            )
+          else if (isMobile) ...[
             _buildDateField(
               controller: _depart,
               label: context.tr('flights.departDate'),
@@ -450,30 +654,32 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
               ],
             ),
 
-          const SizedBox(height: 24),
+          if (_showUnsupportedControls) ...[
+            const SizedBox(height: 24),
 
-          _sectionLabel(
-            context.tr('flights.travelDetails'),
-          ),
-
-          const SizedBox(height: 14),
-
-          if (isMobile) ...[
-            _buildPassengerDropdown(),
-            const SizedBox(height: 14),
-            _buildCabinDropdown(),
-          ] else
-            Row(
-              children: [
-                Expanded(
-                  child: _buildPassengerDropdown(),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: _buildCabinDropdown(),
-                ),
-              ],
+            _sectionLabel(
+              context.tr('flights.travelDetails'),
             ),
+
+            const SizedBox(height: 14),
+
+            if (isMobile) ...[
+              _buildPassengerDropdown(),
+              const SizedBox(height: 14),
+              _buildCabinDropdown(),
+            ] else
+              Row(
+                children: [
+                  Expanded(
+                    child: _buildPassengerDropdown(),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: _buildCabinDropdown(),
+                  ),
+                ],
+              ),
+          ],
 
           const SizedBox(height: 24),
 
@@ -788,47 +994,22 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
   // Results
   // ---------------------------------------------------------------------------
 
-  Widget _buildLoading() {
-    final colors = context.triporaColors;
-    final scheme = Theme.of(context).colorScheme;
-
-    return GlassSurface(
-      variant: GlassVariant.card,
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(
-        vertical: 32,
-      ),
-      child: Column(
-        children: [
-          CircularProgressIndicator(
-            color: scheme.primary,
-            strokeWidth: 2.5,
-          ),
-          const SizedBox(height: 14),
-          Text(
-            context.tr('flights.searchingForFlights'),
-            style: TextStyle(
-              color: colors.textMuted,
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildResults() {
     final colors = context.triporaColors;
+    final visible = _visibleOffers();
     // The phrase carries the number ("3 flights").
     final resultText = context.tr(
-      _flights.length == 1 ? 'flights.result' : 'flights.results',
-      params: {'n': '${_flights.length}'},
+      visible.length == 1 ? 'flights.result' : 'flights.results',
+      params: {'n': '${visible.length}'},
     );
+    // The direct-only filter removed every result: no "0 flights" count,
+    // the empty state below explains it and offers "Show all flights".
+    final filteredOutAll = _directOnly && visible.isEmpty && _offers.isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (!filteredOutAll) ...[
         Row(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
@@ -858,6 +1039,22 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
                       letterSpacing: -0.4,
                     ),
                   ),
+                  if (_directOnly && visible.length != _offers.length) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      context.tr(
+                        'flights.showingOf',
+                        params: {
+                          'shown': '${visible.length}',
+                          'n': '${_offers.length}',
+                        },
+                      ),
+                      style: TextStyle(
+                        color: colors.textMuted,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -865,13 +1062,39 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
         ),
 
         const SizedBox(height: 16),
+        ],
 
-        if (_flights.isEmpty)
-          const _EmptyState()
-        else
-          ..._flights.map(
-            (flight) => _FlightCard(flight),
+        if (_offers.isNotEmpty) ...[
+          FlightResultsToolbar(
+            sort: _sort,
+            directOnly: _directOnly,
+            onSortChanged: _setSort,
+            onDirectOnlyChanged: _setDirectOnly,
           ),
+          const SizedBox(height: 16),
+        ],
+
+        if (_offers.isEmpty)
+          FlightMessageState(
+            key: const Key('flight-empty-state'),
+            icon: Icons.search_off_rounded,
+            title: context.tr('flights.noFlights'),
+            message: context.tr('flights.noFlightsDescription'),
+          )
+        else if (visible.isEmpty)
+          FlightMessageState(
+            key: const Key('flight-no-direct-state'),
+            icon: Icons.filter_alt_off_rounded,
+            title: context.tr('flights.noDirectFlights'),
+            message: context.tr('flights.noDirectFlightsDescription'),
+            actionLabel: context.tr('flights.showAllFlights'),
+            onAction: () => _setDirectOnly(false),
+          )
+        else
+          // ObjectKey keeps each card's expanded state with its flight
+          // when the list is re-sorted or filtered.
+          for (final offer in visible)
+            FlightResultCard(key: ObjectKey(offer), offer: offer),
 
         if (_disclaimer != null) ...[
           const SizedBox(height: 16),
@@ -995,442 +1218,5 @@ class _FlightSearchScreenState extends State<FlightSearchScreen> {
           '${picked.year.toString().padLeft(4, '0')}-'
           '${picked.month.toString().padLeft(2, '0')}';
     }
-  }
-}
-
-// =============================================================================
-// Flight card
-// =============================================================================
-
-class _FlightCard extends StatelessWidget {
-  final Map<String, dynamic> flight;
-
-  const _FlightCard(this.flight);
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.triporaColors;
-
-    final price = flight['price'];
-
-    final money = price is Map
-        ? price
-        : <String, dynamic>{};
-
-    final amount = money['amount'] is num
-        ? (money['amount'] as num).toDouble()
-        : 0.0;
-
-    // Currency code is API/data, not UI text.
-    final currency = (money['currency'] ?? 'USD').toString();
-
-    // Airline name is API/data and should not be translated.
-    final airline = (flight['airline'] ?? '').toString();
-
-    final segments = flight['segments'] is List
-        ? (flight['segments'] as List)
-            .whereType<Map>()
-            .toList()
-        : <Map>[];
-
-    String originCode = '';
-    String destCode = '';
-    String depart = '';
-    String arrive = '';
-    int stops = 0;
-
-    if (segments.isNotEmpty) {
-      final first =
-          Map<String, dynamic>.from(segments.first);
-
-      final depAirport = first['departureAirport'];
-
-      if (depAirport is Map) {
-        originCode =
-            (depAirport['code'] ?? '').toString();
-      }
-
-      depart =
-          (first['departureTime'] ?? '').toString();
-
-      final last =
-          Map<String, dynamic>.from(segments.last);
-
-      final arrAirport = last['arrivalAirport'];
-
-      if (arrAirport is Map) {
-        destCode =
-            (arrAirport['code'] ?? '').toString();
-      }
-
-      arrive =
-          (last['arrivalTime'] ?? '').toString();
-
-      stops = first['stops'] is num
-          ? (first['stops'] as num).toInt()
-          : 0;
-    }
-
-    return GlassSurface(
-      variant: GlassVariant.card,
-      margin: const EdgeInsets.only(
-        bottom: 16,
-      ),
-      borderRadius: BorderRadius.circular(GlassRadius.md),
-      padding: const EdgeInsets.all(20),
-      child: Column(
-          crossAxisAlignment:
-              CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  width: 42,
-                  height: 42,
-                  decoration: BoxDecoration(
-                    color: context.brandFill,
-                    borderRadius:
-                        BorderRadius.circular(10),
-                  ),
-                  child: Icon(
-                    Icons.flight_takeoff_rounded,
-                    color: context.onBrandFill,
-                    size: 19,
-                  ),
-                ),
-
-                const SizedBox(width: 12),
-
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment:
-                        CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        context
-                            .tr('flights.airline')
-                            .toUpperCase(),
-                        style: TextStyle(
-                          color: colors.textMuted,
-                          fontSize: 9,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1,
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        airline.isEmpty
-                            ? context.tr(
-                                'flights.flight',
-                              )
-                            : airline,
-                        maxLines: 1,
-                        overflow:
-                            TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: context.headingColor,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(width: 12),
-
-                Text(
-                  AppPreferences.instance.formatMoney(
-                    amount,
-                    from: currency,
-                  ),
-                  style: GoogleFonts.manrope(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    color: context.headingColor,
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 20),
-
-            Divider(
-              height: 1,
-              color: colors.border,
-            ),
-
-            const SizedBox(height: 20),
-
-            Row(
-              children: [
-                Flexible(
-                  child: _TimeColumn(
-                    code: originCode,
-                    time: depart,
-                  ),
-                ),
-
-                Expanded(
-                  child: Padding(
-                    padding:
-                        const EdgeInsets.symmetric(
-                      horizontal: 16,
-                    ),
-                    child: Column(
-                      children: [
-                        Container(
-                          padding:
-                              const EdgeInsets.symmetric(
-                            horizontal: 9,
-                            vertical: 5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: stops == 0
-                                ? colors.appStatus.success
-                                    .withValues(alpha: 0.12)
-                                : colors.surfaceSecondary,
-                            borderRadius:
-                                BorderRadius.circular(
-                              999,
-                            ),
-                          ),
-                          child: Text(
-                            stops == 0
-                                ? context
-                                    .tr('flights.direct')
-                                    .toUpperCase()
-                                : context.tr(
-                                    'flights.stops',
-                                    params: {
-                                      'count':
-                                          stops.toString(),
-                                    },
-                                  ).toUpperCase(),
-                            style: TextStyle(
-                              color: stops == 0
-                                  ? colors.appStatus.success
-                                  : colors.textMuted,
-                              fontSize: 9,
-                              fontWeight:
-                                  FontWeight.w800,
-                              letterSpacing: 0.6,
-                            ),
-                          ),
-                        ),
-
-                        const SizedBox(height: 8),
-
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Divider(
-                                color: colors.border,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Icon(
-                              Icons.flight_rounded,
-                              size: 15,
-                              color: context.appStatus.info,
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Divider(
-                                color: colors.border,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-                Flexible(
-                  child: _TimeColumn(
-                    code: destCode,
-                    time: arrive,
-                    alignEnd: true,
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-    );
-  }
-}
-
-// =============================================================================
-// Time column
-// =============================================================================
-
-class _TimeColumn extends StatelessWidget {
-  final String code;
-  final String time;
-  final bool alignEnd;
-
-  const _TimeColumn({
-    required this.code,
-    required this.time,
-    this.alignEnd = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.triporaColors;
-
-    final label = time.isEmpty
-        ? '\u2014'
-        : time.replaceFirst(
-            'T',
-            ' ',
-          );
-
-    return Column(
-      crossAxisAlignment: alignEnd
-          ? CrossAxisAlignment.end
-          : CrossAxisAlignment.start,
-      children: [
-        Text(
-          code.isEmpty ? '\u2014' : code,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: GoogleFonts.manrope(
-            fontSize: 20,
-            fontWeight: FontWeight.w800,
-            color: context.headingColor,
-          ),
-        ),
-
-        const SizedBox(height: 5),
-
-        Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 11,
-            color: colors.textMuted,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-// =============================================================================
-// Empty state
-// =============================================================================
-
-class _EmptyState extends StatelessWidget {
-  const _EmptyState();
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.triporaColors;
-
-    return GlassSurface(
-      variant: GlassVariant.card,
-      width: double.infinity,
-      padding: const EdgeInsets.all(28),
-      child: Column(
-        children: [
-          Container(
-            width: 58,
-            height: 58,
-            decoration: BoxDecoration(
-              color: context.brandFill,
-              borderRadius:
-                  BorderRadius.circular(16),
-            ),
-            child: Icon(
-              Icons.search_off_rounded,
-              size: 27,
-              color: context.onBrandFill,
-            ),
-          ),
-
-          const SizedBox(height: 18),
-
-          Text(
-            context.tr('flights.noFlights'),
-            style: GoogleFonts.notoSerif(
-              fontSize: 23,
-              fontWeight: FontWeight.w600,
-              color: context.headingColor,
-            ),
-          ),
-
-          const SizedBox(height: 7),
-
-          Text(
-            context.tr('flights.noFlightsDescription'),
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: colors.textMuted,
-              fontSize: 13,
-              height: 1.5,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// =============================================================================
-// Error banner
-// =============================================================================
-
-class _Banner extends StatelessWidget {
-  final String text;
-  final Color color;
-
-  const _Banner({
-    required this.text,
-    required this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GlassSurface(
-      variant: GlassVariant.card,
-      width: double.infinity,
-      padding: const EdgeInsets.all(14),
-      child: Row(
-        children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.08),
-              borderRadius:
-                  BorderRadius.circular(10),
-            ),
-            child: Icon(
-              Icons.info_outline_rounded,
-              color: color,
-              size: 19,
-            ),
-          ),
-
-          const SizedBox(width: 12),
-
-          Expanded(
-            child: Text(
-              text,
-              style: TextStyle(
-                color: color,
-                fontSize: 13,
-                height: 1.4,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
   }
 }

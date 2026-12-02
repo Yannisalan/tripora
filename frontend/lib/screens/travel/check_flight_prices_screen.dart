@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/network/flight_error.dart';
 import '../../core/l10n/app_localizations.dart';
 import '../../core/design/glass/glass_background.dart';
 import '../../core/design/glass/glass_surface.dart';
@@ -105,9 +106,9 @@ class _CheckFlightPricesScreenState
         _busy = false;
       });
     } catch (e) {
-      _fail(
-        e.toString().replaceFirst('Exception: ', '').trim(),
-      );
+      // Localized, classified message only (core/network/flight_error.dart):
+      // never backend text, HTML or URLs.
+      _fail(context.flightErrorMessage(e));
     }
   }
 

@@ -14,13 +14,26 @@ import 'weather/trip_weather_screen.dart';
 import '../widgets/adaptive_grid.dart';
 import '../core/design/glass/glass_tokens.dart';
 import '../core/utils/trip_dates.dart';
+import '../core/network/ai_error.dart';
+import '../core/l10n/ai_recovery_strings.dart';
+import '../core/l10n/ai_loading_strings.dart';
+import '../widgets/ai_loading.dart';
+import '../widgets/status_message.dart';
+import '../core/l10n/ai_presentation_strings.dart';
+import '../core/utils/itinerary_integrity.dart';
 
 class TripDetailsScreen extends StatefulWidget {
   final TripModel trip;
 
+  /// Opens the existing edit sheet once, right after the first frame. Used
+  /// by the itinerary screen's "Edit trip"; every other entry point leaves
+  /// it off, so ordinary visits are unchanged.
+  final bool openEditOnStart;
+
   const TripDetailsScreen({
     super.key,
     required this.trip,
+    this.openEditOnStart = false,
   });
 
   @override
@@ -40,6 +53,44 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
 
   String? _errorMessage;
 
+  /// Bumped every time an AI mutation (regenerate, swap, edit) applies its
+  /// returned trip. A trip load that started before the bump carries older
+  /// data and is dropped instead of overwriting the newer trip.
+  int _tripRevision = 0;
+
+  /// The last AI operation that failed and can be retried from the banner.
+  /// Cleared when it is retried, dismissed or succeeds.
+  _FailedAiOperation? _failedOperation;
+
+  /// Values entered in the edit sheet that have not been saved yet. Kept
+  /// after a failed save so nothing has to be typed again; cleared after a
+  /// successful save or an intentional dismissal.
+  _EditDraft? _editDraft;
+
+  /// True while the edit sheet is on screen.
+  bool _editSheetOpen = false;
+
+  /// True while the save in flight changed the dates, so the backend is
+  /// rebuilding the itinerary with the AI (not an ordinary save).
+  bool _saveUsesAi = false;
+
+  /// One AI mutation at a time on this trip: regenerate, swap and edit each
+  /// replace the whole trip, so running two could let the older response
+  /// overwrite the newer one. Scoped to this screen only.
+  bool get _isMutating =>
+      _isSaving || _isRegenerating || _swappingKey != null;
+
+  /// What part of the current itinerary cannot be displayed (structure
+  /// only; never inferred from the dates).
+  ItineraryIntegrity get _itineraryIntegrity =>
+      ItineraryIntegrity.inspect(_trip.itinerary);
+
+  /// Applies a trip returned by an AI mutation. Call inside setState.
+  void _applyMutationResult(TripModel trip) {
+    _trip = trip;
+    _tripRevision++;
+  }
+
   static const List<String> _availableInterests = [
     'Culture',
     'Food',
@@ -56,6 +107,15 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
 
     _trip = widget.trip;
     _loadTripDetails();
+
+    // initState runs once per screen, so the sheet opens at most once and
+    // never again on rebuilds. Same sheet, locks and recovery as the Edit
+    // button.
+    if (widget.openEditOnStart) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showEditTripSheet();
+      });
+    }
   }
 
   Future<void> _loadTripDetails() async {
@@ -72,10 +132,19 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
       _errorMessage = null;
     });
 
+    // An AI mutation that lands while this load is in flight is newer than
+    // what this load returns.
+    final revision = _tripRevision;
+
     try {
       final freshTrip = await _tripService.getTrip(tripId);
 
       if (!mounted) return;
+
+      if (revision != _tripRevision) {
+        setState(() => _isLoading = false);
+        return;
+      }
 
       setState(() {
         _trip = freshTrip;
@@ -86,6 +155,11 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
 
       if (!mounted) return;
 
+      if (revision != _tripRevision) {
+        setState(() => _isLoading = false);
+        return;
+      }
+
       setState(() {
         _isLoading = false;
         _errorMessage = _extractErrorMessage(error);
@@ -94,19 +168,23 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
   }
 
   String _extractErrorMessage(Object error) {
-    // Regenerate, swap and date edits all call the AI: show the same
-    // localized "AI is busy" message the planner uses.
-    if (error is AiBusyException) {
-      return context.tr('planner.aiBusy');
+    // AI calls (regenerate, swap, date edits) and any network failure or
+    // timeout get the central localized message; raw text can contain the
+    // API URL.
+    if (classifyAiError(error) != AiErrorKind.unexpected ||
+        error is AiRequestException) {
+      return context.aiErrorMessage(error);
     }
 
+    // Non-AI trip loading keeps its hand-written service messages
+    // ("Trip not found." etc.); anything else gets the safe fallback.
     final message = error.toString();
 
     if (message.startsWith('Exception: ')) {
       return message.replaceFirst('Exception: ', '');
     }
 
-    return message;
+    return context.aiErrorMessage(error);
   }
 
   /// "1 day" / "8 days": the translated phrase carries the number.
@@ -256,20 +334,24 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
         actions: [
           if (!_isLoading && _errorMessage == null)
             IconButton(
-              tooltip: context.tr('details.editTrip'),
+              key: const Key('trip-action-edit'),
+              tooltip: _isMutating
+                  ? context.trRecovery('recovery.updateInProgress')
+                  : context.tr('details.editTrip'),
               icon: const Icon(Icons.edit_outlined),
-              onPressed:
-                      _isSaving || _isRegenerating || TripService.isOffline
+              onPressed: _isMutating || TripService.isOffline
                   ? null
                   : _showEditTripSheet,
             ),
           if (!_isLoading && _errorMessage == null)
             IconButton(
-              tooltip: context.tr('details.regenerateItinerary'),
+              key: const Key('trip-action-regenerate'),
+              tooltip: _isMutating
+                  ? context.trRecovery('recovery.updateInProgress')
+                  : context.tr('details.regenerateItinerary'),
               icon: const Icon(Icons.auto_awesome_outlined),
               color: context.appStatus.info,
-              onPressed:
-                      _isSaving || _isRegenerating || TripService.isOffline
+              onPressed: _isMutating || TripService.isOffline
                   ? null
                   : _regenerateItinerary,
             ),
@@ -347,6 +429,10 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
                               _buildInlineErrorBanner(),
                               const SizedBox(height: 18),
                             ],
+                            if (_failedOperation != null) ...[
+                              _buildAiFailureBanner(),
+                              const SizedBox(height: 18),
+                            ],
                             _buildTripOverview(),
                             const SizedBox(height: 24),
                             _buildStatsRow(),
@@ -362,6 +448,10 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
                               const SizedBox(height: 32),
                             _buildItineraryHeader(),
                             const SizedBox(height: 18),
+                            if (_itineraryIntegrity.hasProblems) ...[
+                              _buildIncompleteItineraryNotice(),
+                              const SizedBox(height: 18),
+                            ],
                             if (_trip.itinerary.isEmpty)
                               _buildEmptyItinerary()
                             else
@@ -444,9 +534,13 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
                             ? context.tr(
                                 'details.regeneratingItinerary',
                               )
-                            : context.tr(
-                                'details.savingTrip',
-                              ),
+                            : _saveUsesAi
+                                ? context.trAiLoading(
+                                    'aiLoading.rebuildingTitle',
+                                  )
+                                : context.tr(
+                                    'details.savingTrip',
+                                  ),
                         style: TextStyle(
                           fontFamily: 'Noto Serif',
                           fontSize: 20,
@@ -455,21 +549,25 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
                         ),
                       ),
                       const SizedBox(height: 6),
-                      Text(
-                        _isRegenerating
-                            ? context.tr(
-                                'details.regeneratingDescription',
-                              )
-                            : context.tr(
-                                'details.savingDescription',
-                              ),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 13,
-                          height: 1.5,
-                          color: colors.textMuted,
+                      // AI work gets the same honest "about a minute" hint
+                      // (and reassurance) as planner generation; an
+                      // ordinary save keeps its own short description.
+                      if (_isRegenerating || _saveUsesAi)
+                        AiWaitHint(
+                          message: context.trAiLoading(
+                            _isRegenerating
+                                ? 'aiLoading.regenerateHint'
+                                : 'aiLoading.editHint',
+                          ),
+                        )
+                      else
+                        Text(
+                          context.tr(
+                            'details.savingDescription',
+                          ),
+                          textAlign: TextAlign.center,
+                          style: aiWaitHintStyle(context),
                         ),
-                      ),
                     ],
                   ),
                 ),
@@ -483,7 +581,7 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
   Future<void> _regenerateItinerary() async {
     final tripId = _trip.id;
 
-    if (tripId == null || _isRegenerating || TripService.isOffline) {
+    if (tripId == null || _isMutating || TripService.isOffline) {
       return;
     }
 
@@ -556,10 +654,27 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
       return;
     }
 
+    await _runRegeneration(tripId);
+  }
+
+  /// Sends one regeneration request for [tripId]. Used by the first attempt
+  /// and by Retry, which repeats it with the same trip id. Never retries on
+  /// its own and never creates a trip.
+  Future<void> _runRegeneration(int tripId) async {
+    if (_isMutating || TripService.isOffline) {
+      return;
+    }
+
     setState(() {
       _isRegenerating = true;
-      _errorMessage = null;
+      _failedOperation = null;
     });
+
+    // Spoken once. Success and failure are spoken by their SnackBars.
+    AiAnnouncer.announce(
+      context,
+      context.trAiLoading('aiLoading.announceRegenerateStart'),
+    );
 
     try {
       final updatedTrip =
@@ -568,7 +683,7 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
       if (!mounted) return;
 
       setState(() {
-        _trip = updatedTrip;
+        _applyMutationResult(updatedTrip);
         _isRegenerating = false;
       });
 
@@ -578,11 +693,17 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
     } catch (error) {
       if (!mounted) return;
 
-      final message = _extractErrorMessage(error);
+      // AI operation: central localized message only. The current trip
+      // stays on screen and every action stays available.
+      final message = context.aiErrorMessage(error);
 
       setState(() {
         _isRegenerating = false;
-        _errorMessage = message;
+        _failedOperation = _FailedAiOperation.regenerate(
+          tripId: tripId,
+          message: message,
+          timedOut: classifyAiError(error) == AiErrorKind.timeout,
+        );
       });
 
       _showMessage(
@@ -592,18 +713,49 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
     }
   }
 
+  /// Retry from the failure banner. Regeneration is sent again for the same
+  /// trip (the confirmation was already given; AI consent is still
+  /// checked). A failed edit reopens the sheet with the unsaved values.
+  Future<void> _retryFailedOperation() async {
+    final failed = _failedOperation;
+
+    if (failed == null || _isMutating || TripService.isOffline) {
+      return;
+    }
+
+    switch (failed.kind) {
+      case _AiOperationKind.regenerate:
+        if (!await ensureAiConsent(context) || !mounted) {
+          return;
+        }
+        await _runRegeneration(failed.tripId);
+      case _AiOperationKind.edit:
+        await _showEditTripSheet();
+    }
+  }
+
+  void _dismissFailedOperation() {
+    setState(() {
+      if (_failedOperation?.kind == _AiOperationKind.edit) {
+        // Dismissing the banner discards the unsaved edit on purpose.
+        _editDraft = null;
+      }
+      _failedOperation = null;
+    });
+  }
+
   Future<void> _swapActivity(
     int dayNumber,
     String time,
   ) async {
     final tripId = _trip.id;
 
-    if (tripId == null || _swappingKey != null || TripService.isOffline) {
+    if (tripId == null || _isMutating || TripService.isOffline) {
       return;
     }
 
     // Swapping sends trip details and planned activities to the AI.
-    if (!await ensureAiConsent(context) || !mounted) {
+    if (!await ensureAiConsent(context) || !mounted || _isMutating) {
       return;
     }
 
@@ -612,6 +764,11 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
     setState(() {
       _swappingKey = swappingKey;
     });
+
+    AiAnnouncer.announce(
+      context,
+      context.trAiLoading('aiLoading.announceSwapStart'),
+    );
 
     try {
       final updatedTrip = await _tripService.swapActivity(
@@ -623,7 +780,7 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
       if (!mounted) return;
 
       setState(() {
-        _trip = updatedTrip;
+        _applyMutationResult(updatedTrip);
         _swappingKey = null;
       });
 
@@ -633,7 +790,8 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
     } catch (error) {
       if (!mounted) return;
 
-      final message = _extractErrorMessage(error);
+      // AI operation: central localized message only.
+      final message = context.aiErrorMessage(error);
 
       setState(() {
         _swappingKey = null;
@@ -649,17 +807,12 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
   Future<void> _showEditTripSheet() async {
     final tripId = _trip.id;
 
-    if (tripId == null || _isSaving || TripService.isOffline) {
+    if (tripId == null ||
+        _isMutating ||
+        _editSheetOpen ||
+        TripService.isOffline) {
       return;
     }
-
-    final destinationController = TextEditingController(
-      text: _trip.destination,
-    );
-
-    DateTime startDate = _trip.startDate;
-    DateTime endDate = _trip.endDate;
-    int travelers = _trip.travelers;
 
     const budgetOptions = [
       'Budget',
@@ -667,22 +820,65 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
       'Luxury',
     ];
 
-    String budget = budgetOptions.contains(_trip.budget)
-        ? _trip.budget
-        : 'Moderate';
+    // Unsaved values from a failed save win over the stored trip, so the
+    // user never has to type them again.
+    final draft = _editDraft ??
+        _EditDraft.fromTrip(
+          _trip,
+          budgetOptions: budgetOptions,
+        );
+    _editDraft = draft;
 
-    String travelStyle = _trip.travelStyle.isEmpty
-        ? 'Balanced'
-        : _trip.travelStyle;
+    final destinationController = TextEditingController(
+      text: draft.destination,
+    );
 
-    final selectedInterests = _trip.interests.toSet();
+    DateTime startDate = draft.startDate;
+    DateTime endDate = draft.endDate;
+    int travelers = draft.travelers;
+    String budget = draft.budget;
+    String travelStyle = draft.travelStyle;
+    final selectedInterests = draft.interests.toSet();
 
-    final updatedTrip = await showModalBottomSheet<TripModel>(
+    void syncDraft() {
+      draft
+        ..destination = destinationController.text
+        ..startDate = startDate
+        ..endDate = endDate
+        ..travelers = travelers
+        ..budget = budget
+        ..travelStyle = travelStyle
+        ..interests = selectedInterests.toSet();
+    }
+
+    // A failed edit reopened from the banner shows its error in the sheet.
+    String? sheetError = _failedOperation?.kind == _AiOperationKind.edit
+        ? _failedOperation!.message
+        : null;
+    bool sheetTimedOut = _failedOperation?.kind == _AiOperationKind.edit &&
+        _failedOperation!.timedOut;
+    bool sheetSaving = false;
+    bool sheetSavingAi = false;
+    bool saved = false;
+
+    setState(() {
+      _editSheetOpen = true;
+      if (_failedOperation?.kind == _AiOperationKind.edit) {
+        _failedOperation = null;
+      }
+    });
+
+    await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetContext) {
-        return StatefulBuilder(
+        // The sheet owns the controller: it is disposed when the sheet's
+        // route is gone (after its exit animation), not when this method
+        // resumes, because a save can rebuild the sheet while it closes.
+        return _ControllerOwner(
+          controller: destinationController,
+          child: StatefulBuilder(
           builder: (context, setSheetState) {
             final colors = context.triporaColors;
             final scheme = Theme.of(context).colorScheme;
@@ -716,7 +912,11 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
               });
             }
 
-            void submit() {
+            Future<void> submit() async {
+              if (sheetSaving) {
+                return;
+              }
+
               final destination =
                   destinationController.text.trim();
 
@@ -728,24 +928,82 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
                 return;
               }
 
-              Navigator.of(sheetContext).pop(
-                TripModel(
-                  id: _trip.id,
-                  destination: destination,
-                  startDate: startDate,
-                  endDate: endDate,
-                  travelers: travelers,
-                  budget: budget,
-                  travelStyle: travelStyle,
-                  interests: selectedInterests.toList(),
-                  itinerary: _trip.itinerary,
-                  estimatedCost: _trip.estimatedCost,
-                  createdAt: _trip.createdAt,
-                ),
+              syncDraft();
+
+              final updatedTrip = TripModel(
+                id: _trip.id,
+                destination: destination,
+                startDate: startDate,
+                endDate: endDate,
+                travelers: travelers,
+                budget: budget,
+                travelStyle: travelStyle,
+                interests: selectedInterests.toList(),
+                itinerary: _trip.itinerary,
+                estimatedCost: _trip.estimatedCost,
+                createdAt: _trip.createdAt,
               );
+
+              // New dates make the backend rebuild the itinerary with the
+              // AI. Declining keeps the sheet open with every value intact.
+              final datesChanged =
+                  !DateUtils.isSameDay(updatedTrip.startDate, _trip.startDate) ||
+                  !DateUtils.isSameDay(updatedTrip.endDate, _trip.endDate);
+              if (datesChanged &&
+                  (!await ensureAiConsent(this.context) || !mounted)) {
+                return;
+              }
+
+              if (!_editSheetOpen || _isMutating) {
+                return;
+              }
+
+              setSheetState(() {
+                sheetSaving = true;
+                sheetSavingAi = datesChanged;
+                sheetError = null;
+                sheetTimedOut = false;
+              });
+
+              if (datesChanged) {
+                // Only date changes call the AI; ordinary saves stay quiet
+                // and are confirmed by their SnackBar.
+                AiAnnouncer.announce(
+                  this.context,
+                  this.context.trAiLoading('aiLoading.announceEditStart'),
+                );
+              }
+
+              final failure = await _saveTripEdits(
+                tripId,
+                updatedTrip,
+                usesAi: datesChanged,
+              );
+
+              if (failure == null) {
+                saved = true;
+                if (_editSheetOpen && sheetContext.mounted) {
+                  Navigator.of(sheetContext).pop();
+                }
+                return;
+              }
+
+              if (_editSheetOpen && context.mounted) {
+                setSheetState(() {
+                  sheetSaving = false;
+                  sheetSavingAi = false;
+                  sheetError = failure.message;
+                  sheetTimedOut = failure.timedOut;
+                });
+              }
             }
 
-            return Container(
+            // While a save is in flight the sheet cannot be closed with
+            // back or a barrier tap, so its result always lands in it.
+            return PopScope(
+              canPop: !sheetSaving,
+              child: Container(
+              key: const Key('edit-trip-sheet'),
               decoration: BoxDecoration(
                 color: colors.surface,
                 borderRadius: const BorderRadius.vertical(
@@ -1071,19 +1329,41 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
 
                         const SizedBox(height: 24),
 
+                        if (sheetError != null) ...[
+                          _buildEditErrorBox(
+                            sheetError!,
+                            timedOut: sheetTimedOut,
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+
                         SizedBox(
                           width: double.infinity,
                           height: 48,
                           child: FilledButton.icon(
-                            onPressed: submit,
-                            icon: const Icon(
-                              Icons.save_outlined,
-                              size: 19,
-                            ),
+                            key: const Key('edit-trip-save'),
+                            onPressed: sheetSaving ? null : submit,
+                            icon: sheetSaving
+                                ? SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: context.onBrandFill,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.save_outlined,
+                                    size: 19,
+                                  ),
                             label: Text(
-                              context.tr(
-                                'details.saveChanges',
-                              ),
+                              !sheetSaving
+                                  ? context.tr('details.saveChanges')
+                                  : sheetSavingAi
+                                      ? context.trAiLoading(
+                                          'aiLoading.rebuildingTitle',
+                                        )
+                                      : context.tr('details.savingTrip'),
                               style: const TextStyle(
                                 fontWeight: FontWeight.w600,
                               ),
@@ -1098,34 +1378,68 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
                             ),
                           ),
                         ),
+
+                        // Date changes rebuild the itinerary with the AI:
+                        // say so, with the same hint as other AI waits.
+                        if (sheetSaving && sheetSavingAi) ...[
+                          const SizedBox(height: 12),
+                          AiWaitHint(
+                            key: const Key('edit-trip-ai-hint'),
+                            message: context.trAiLoading(
+                              'aiLoading.editHint',
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
                 ),
               ),
+              ),
             );
           },
+          ),
         );
       },
     );
 
-    destinationController.dispose();
+    syncDraft();
 
-    if (updatedTrip == null || !mounted) {
-      return;
-    }
-
-    // New dates make the backend rebuild the itinerary with the AI.
-    final datesChanged =
-        !DateUtils.isSameDay(updatedTrip.startDate, _trip.startDate) ||
-        !DateUtils.isSameDay(updatedTrip.endDate, _trip.endDate);
-    if (datesChanged && (!await ensureAiConsent(context) || !mounted)) {
+    if (!mounted) {
       return;
     }
 
     setState(() {
+      _editSheetOpen = false;
+
+      if (saved) {
+        _editDraft = null;
+      } else if (sheetError != null) {
+        // Closed after a failed save: keep the values and offer them again
+        // from the banner instead of silently dropping them.
+        _failedOperation = _FailedAiOperation.edit(
+          message: sheetError!,
+          timedOut: sheetTimedOut,
+        );
+      } else if (!_isSaving) {
+        // Intentional dismissal without a failure discards the draft.
+        _editDraft = null;
+      }
+    });
+  }
+
+  /// Sends the edited trip. Returns null on success, or the localized error
+  /// message (and whether the client timed out) on failure. The stored trip
+  /// is only replaced by the server's response to a successful save, never
+  /// by the unsaved values.
+  Future<({String message, bool timedOut})?> _saveTripEdits(
+    int tripId,
+    TripModel updatedTrip, {
+    required bool usesAi,
+  }) async {
+    setState(() {
       _isSaving = true;
-      _errorMessage = null;
+      _saveUsesAi = usesAi;
     });
 
     try {
@@ -1134,30 +1448,44 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
         trip: updatedTrip,
       );
 
-      if (!mounted) return;
+      if (!mounted) return null;
 
       setState(() {
-        _trip = savedTrip;
+        _applyMutationResult(savedTrip);
         _isSaving = false;
+        _saveUsesAi = false;
+        _editDraft = null;
       });
 
       _showMessage(
         context.tr('details.tripUpdated'),
       );
-    } catch (error) {
-      if (!mounted) return;
 
-      final message = _extractErrorMessage(error);
+      return null;
+    } catch (error) {
+      // AI operation (date edits rebuild the itinerary): central localized
+      // message only.
+      final message = aiErrorMessage(error);
+      // A timeout only stops waiting; the save may still have happened.
+      final timedOut = classifyAiError(error) == AiErrorKind.timeout;
+
+      if (!mounted) return (message: message, timedOut: timedOut);
 
       setState(() {
         _isSaving = false;
-        _errorMessage = message;
+        _saveUsesAi = false;
+        if (!_editSheetOpen) {
+          // The sheet is gone (closed by drag while saving): report here.
+          // Nothing else shows this failure, so the banner speaks it.
+          _failedOperation = _FailedAiOperation.edit(
+            message: message,
+            timedOut: timedOut,
+            announce: true,
+          );
+        }
       });
 
-      _showMessage(
-        message,
-        isError: true,
-      );
+      return (message: message, timedOut: timedOut);
     }
   }
 
@@ -1241,14 +1569,17 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(message),
+        // Icon + spoken status name: success and error never rely on
+        // colour alone.
+        statusSnackBar(
+          context,
+          kind: isError ? StatusKind.error : StatusKind.success,
+          message: message,
           backgroundColor: isError
               ? statusColors?.error ??
                   Theme.of(context).colorScheme.error
               : statusColors?.success ??
                   context.triporaColors.appStatus.success,
-          behavior: SnackBarBehavior.floating,
         ),
       );
   }
@@ -1324,6 +1655,86 @@ style: TextStyle(
           ),
         ),
       ),
+    );
+  }
+
+  /// Failed AI operation: the trip stays on screen, the reason is shown
+  /// (central localized message) with an explicit Retry and a Dismiss.
+  Widget _buildAiFailureBanner() {
+    final failed = _failedOperation!;
+    final isEdit = failed.kind == _AiOperationKind.edit;
+    final canRetry = !_isMutating && !TripService.isOffline;
+
+    // Live region only when nothing else reports this failure. A failed
+    // regeneration already shows a SnackBar (a live region), and a failed
+    // edit was already spoken inside the sheet; a second live region would
+    // read the same failure twice.
+    return StatusMessage(
+      key: const Key('ai-failure-banner'),
+      // A timeout is not known to have failed: warning, not error.
+      kind: failed.timedOut ? StatusKind.warning : StatusKind.error,
+      liveRegion: failed.announce,
+      title: context.trRecovery(
+        isEdit
+            ? (failed.timedOut
+                ? 'recovery.editTimedOutClosed'
+                : 'recovery.editFailedClosed')
+            : (failed.timedOut
+                ? 'recovery.regenerateTimedOut'
+                : 'recovery.regenerateFailed'),
+      ),
+      message: failed.message,
+      messageKey: const Key('ai-failure-message'),
+      actions: [
+        TextButton(
+          key: const Key('ai-failure-dismiss'),
+          onPressed: _dismissFailedOperation,
+          child: Text(context.trRecovery('recovery.dismiss')),
+        ),
+        FilledButton.icon(
+          key: const Key('ai-failure-retry'),
+          onPressed: canRetry ? _retryFailedOperation : null,
+          style: FilledButton.styleFrom(
+            backgroundColor: context.brandFill,
+            foregroundColor: context.onBrandFill,
+          ),
+          icon: Icon(
+            isEdit ? Icons.edit_outlined : Icons.refresh_outlined,
+            size: 18,
+          ),
+          label: Text(
+            isEdit
+                ? context.trRecovery('recovery.reviewChanges')
+                : context.tr('common.tryAgain'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Failed save inside the edit sheet: the values stay in the form. It is
+  /// the only report of this failure, so it is a live region.
+  Widget _buildEditErrorBox(String message, {bool timedOut = false}) {
+    return StatusMessage(
+      key: const Key('edit-trip-error'),
+      kind: timedOut ? StatusKind.warning : StatusKind.error,
+      liveRegion: true,
+      title: context.trRecovery(
+        timedOut ? 'recovery.editTimedOut' : 'recovery.editFailed',
+      ),
+      message: message,
+    );
+  }
+
+  /// Subtle notice when part of the stored itinerary cannot be read. It
+  /// never says the AI failed, and nothing is shown in place of the
+  /// unreadable entries.
+  Widget _buildIncompleteItineraryNotice() {
+    return StatusMessage(
+      key: const Key('itinerary-incomplete-notice'),
+      kind: StatusKind.info,
+      title: context.trPresentation('itinerary.incompleteTitle'),
+      message: context.trPresentation('itinerary.incompleteBody'),
     );
   }
 
@@ -3193,8 +3604,7 @@ style: TextStyle(
                       if (dayNumber != null && time.isNotEmpty)
                         IconButton(
                           onPressed:
-                              _swappingKey != null ||
-                                      TripService.isOffline
+                              _isMutating || TripService.isOffline
                                   ? null
                                   : () => _swapActivity(
                                         dayNumber,
@@ -3215,9 +3625,17 @@ style: TextStyle(
                                   size: 18,
                                   color: context.appStatus.info,
                                 ),
-                          tooltip: context.tr(
-                            'details.swapActivity',
-                          ),
+                          tooltip: _swappingKey == '$dayNumber|$time'
+                              ? context.trAiLoading(
+                                  'aiLoading.swapInProgress',
+                                )
+                              : _isMutating
+                                  ? context.trRecovery(
+                                      'recovery.updateInProgress',
+                                    )
+                                  : context.tr(
+                                      'details.swapActivity',
+                                    ),
                           visualDensity:
                               VisualDensity.compact,
                           padding:
@@ -3258,6 +3676,20 @@ style: TextStyle(
                         height: 1.5,
                         color: context
                             .triporaColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                  // Visible, localized progress next to the activity being
+                  // replaced. The current activity stays until the new one
+                  // arrives. Not a live region: the start was announced.
+                  if (_swappingKey == '$dayNumber|$time') ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      context.trAiLoading('aiLoading.swapInProgress'),
+                      key: const Key('swap-in-progress'),
+                      style: aiWaitHintStyle(context).copyWith(
+                        color: context.appStatus.info,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ],
@@ -3352,4 +3784,100 @@ class _DeckItem {
     this.subtitle,
     this.onTap,
   );
+}
+
+enum _AiOperationKind { regenerate, edit }
+
+/// A failed AI operation the banner can retry.
+class _FailedAiOperation {
+  const _FailedAiOperation.regenerate({
+    required this.tripId,
+    required this.message,
+    this.timedOut = false,
+  })  : kind = _AiOperationKind.regenerate,
+        announce = false;
+
+  const _FailedAiOperation.edit({
+    required this.message,
+    this.timedOut = false,
+    this.announce = false,
+  })  : kind = _AiOperationKind.edit,
+        tripId = 0;
+
+  final _AiOperationKind kind;
+
+  /// The trip the failed regeneration was for; Retry sends it again.
+  final int tripId;
+
+  /// Localized message from the central AI error classifier.
+  final String message;
+
+  /// The client stopped waiting; the backend may still have finished, so
+  /// the banner must not claim nothing changed.
+  final bool timedOut;
+
+  /// The banner is the only place this failure is reported, so it is a
+  /// live region (screen readers speak it once).
+  final bool announce;
+}
+
+/// Unsaved edit-sheet values.
+class _EditDraft {
+  _EditDraft({
+    required this.destination,
+    required this.startDate,
+    required this.endDate,
+    required this.travelers,
+    required this.budget,
+    required this.travelStyle,
+    required this.interests,
+  });
+
+  factory _EditDraft.fromTrip(
+    TripModel trip, {
+    required List<String> budgetOptions,
+  }) {
+    return _EditDraft(
+      destination: trip.destination,
+      startDate: trip.startDate,
+      endDate: trip.endDate,
+      travelers: trip.travelers,
+      budget: budgetOptions.contains(trip.budget) ? trip.budget : 'Moderate',
+      travelStyle: trip.travelStyle.isEmpty ? 'Balanced' : trip.travelStyle,
+      interests: trip.interests.toSet(),
+    );
+  }
+
+  String destination;
+  DateTime startDate;
+  DateTime endDate;
+  int travelers;
+  String budget;
+  String travelStyle;
+  Set<String> interests;
+}
+
+/// Disposes [controller] when this widget leaves the tree.
+class _ControllerOwner extends StatefulWidget {
+  const _ControllerOwner({
+    required this.controller,
+    required this.child,
+  });
+
+  final TextEditingController controller;
+  final Widget child;
+
+  @override
+  State<_ControllerOwner> createState() => _ControllerOwnerState();
+}
+
+class _ControllerOwnerState extends State<_ControllerOwner> {
+  @override
+  void dispose() {
+    widget.controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

@@ -1329,6 +1329,609 @@ class AppLocalizations {
       'pt': 'Tente outras datas ou aeroportos.',
     },
 
+    'flights.bookingOpensOutside': {
+      'en': 'Opens outside Tripora',
+      'es': 'Se abre fuera de Tripora',
+      'fr': 'S’ouvre en dehors de Tripora',
+      'de': 'Öffnet sich außerhalb von Tripora',
+      'it': 'Si apre fuori da Tripora',
+      'pt': 'Abre fora do Tripora',
+    },
+
+    'flights.a11yRoute': {
+      'en': '{from} to {to}',
+      'es': '{from} a {to}',
+      'fr': '{from} à {to}',
+      'de': '{from} nach {to}',
+      'it': '{from} a {to}',
+      'pt': '{from} para {to}',
+    },
+
+    'flights.a11yDeparts': {
+      'en': 'departs {when}',
+      'es': 'sale {when}',
+      'fr': 'départ {when}',
+      'de': 'Abflug {when}',
+      'it': 'partenza {when}',
+      'pt': 'parte {when}',
+    },
+
+    'flights.a11yArrives': {
+      'en': 'arrives {when}',
+      'es': 'llega {when}',
+      'fr': 'arrivée {when}',
+      'de': 'Ankunft {when}',
+      'it': 'arrivo {when}',
+      'pt': 'chega {when}',
+    },
+
+    'flights.a11yAt': {
+      'en': '{date} at {time}',
+      'es': '{date} a las {time}',
+      'fr': '{date} à {time}',
+      'de': '{date} um {time}',
+      'it': '{date} alle {time}',
+      'pt': '{date} às {time}',
+    },
+
+    'flights.a11yDuration': {
+      'en': 'travel time {d}',
+      'es': 'duración {d}',
+      'fr': 'durée {d}',
+      'de': 'Reisedauer {d}',
+      'it': 'durata {d}',
+      'pt': 'duração {d}',
+    },
+
+    'flights.a11yShowHint': {
+      'en': 'Shows more information about this flight',
+      'es': 'Muestra más información sobre este vuelo',
+      'fr': 'Affiche plus d’informations sur ce vol',
+      'de': 'Zeigt weitere Informationen zu diesem Flug',
+      'it': 'Mostra altre informazioni su questo volo',
+      'pt': 'Mostra mais informações sobre este voo',
+    },
+
+    'flights.a11yHideHint': {
+      'en': 'Hides the extra information about this flight',
+      'es': 'Oculta la información adicional de este vuelo',
+      'fr': 'Masque les informations supplémentaires sur ce vol',
+      'de': 'Blendet die zusätzlichen Informationen zu diesem Flug aus',
+      'it': 'Nasconde le informazioni aggiuntive su questo volo',
+      'pt': 'Oculta as informações adicionais deste voo',
+    },
+
+    'flights.a11yOpensExternal': {
+      'en': 'Opens an external website or app',
+      'es': 'Abre un sitio web o una aplicación externa',
+      'fr': 'Ouvre un site web ou une application externe',
+      'de': 'Öffnet eine externe Website oder App',
+      'it': 'Apre un sito web o un’app esterna',
+      'pt': 'Abre um site ou aplicativo externo',
+    },
+
+    'flights.a11yFoundOne': {
+      'en': '1 flight found',
+      'es': '1 vuelo encontrado',
+      'fr': '1 vol trouvé',
+      'de': '1 Flug gefunden',
+      'it': '1 volo trovato',
+      'pt': '1 voo encontrado',
+    },
+
+    'flights.a11yFoundMany': {
+      'en': '{n} flights found',
+      'es': '{n} vuelos encontrados',
+      'fr': '{n} vols trouvés',
+      'de': '{n} Flüge gefunden',
+      'it': '{n} voli trovati',
+      'pt': '{n} voos encontrados',
+    },
+
+    'flights.a11ySortedBy': {
+      'en': 'Sorted by {option}',
+      'es': 'Ordenado por: {option}',
+      'fr': 'Trié par : {option}',
+      'de': 'Sortiert nach: {option}',
+      'it': 'Ordinato per: {option}',
+      'pt': 'Ordenado por: {option}',
+    },
+
+    'flights.a11yShowingAll': {
+      'en': 'Showing all {n} flights',
+      'es': 'Se muestran los {n} vuelos',
+      'fr': 'Les {n} vols sont affichés',
+      'de': 'Alle {n} Flüge werden angezeigt',
+      'it': 'Vengono mostrati tutti i {n} voli',
+      'pt': 'Mostrando todos os {n} voos',
+    },
+
+    'flights.a11yError': {
+      'en': 'Search failed: {message}',
+      'es': 'La búsqueda falló: {message}',
+      'fr': 'La recherche a échoué : {message}',
+      'de': 'Suche fehlgeschlagen: {message}',
+      'it': 'Ricerca non riuscita: {message}',
+      'pt': 'A pesquisa falhou: {message}',
+    },
+
+    'flights.notInResults': {
+      'en': 'Not available in these results',
+      'es': 'No disponible en estos resultados',
+      'fr': 'Non disponible dans ces résultats',
+      'de': 'In diesen Ergebnissen nicht verfügbar',
+      'it': 'Non disponibile in questi risultati',
+      'pt': 'Não disponível nestes resultados',
+    },
+
+    'flights.infoLabel': {
+      'en': '{label}: ',
+      'es': '{label}: ',
+      'fr': '{label} : ',
+      'de': '{label}: ',
+      'it': '{label}: ',
+      'pt': '{label}: ',
+    },
+
+    'flights.infoRoute': {
+      'en': 'Route',
+      'es': 'Ruta',
+      'fr': 'Itinéraire',
+      'de': 'Strecke',
+      'it': 'Rotta',
+      'pt': 'Rota',
+    },
+
+    'flights.infoDate': {
+      'en': 'Date',
+      'es': 'Fecha',
+      'fr': 'Date du vol',
+      'de': 'Datum',
+      'it': 'Data',
+      'pt': 'Data',
+    },
+
+    'flights.missingTimes': {
+      'en': 'Departure and arrival times',
+      'es': 'Horas de salida y llegada',
+      'fr': 'Heures de départ et d’arrivée',
+      'de': 'Abflug- und Ankunftszeiten',
+      'it': 'Orari di partenza e arrivo',
+      'pt': 'Horários de partida e chegada',
+    },
+
+    'flights.missingDepartureTime': {
+      'en': 'Departure time',
+      'es': 'Hora de salida',
+      'fr': 'Heure de départ',
+      'de': 'Abflugzeit',
+      'it': 'Orario di partenza',
+      'pt': 'Horário de partida',
+    },
+
+    'flights.missingArrivalTime': {
+      'en': 'Arrival time',
+      'es': 'Hora de llegada',
+      'fr': 'Heure d’arrivée',
+      'de': 'Ankunftszeit',
+      'it': 'Orario di arrivo',
+      'pt': 'Horário de chegada',
+    },
+
+    'flights.missingDuration': {
+      'en': 'Total travel time',
+      'es': 'Duración total del viaje',
+      'fr': 'Durée totale du trajet',
+      'de': 'Gesamte Reisedauer',
+      'it': 'Durata totale del viaggio',
+      'pt': 'Duração total da viagem',
+    },
+
+    'flights.missingAirline': {
+      'en': 'Airline',
+      'es': 'Aerolínea',
+      'fr': 'Compagnie aérienne',
+      'de': 'Fluggesellschaft',
+      'it': 'Compagnia aerea',
+      'pt': 'Companhia aérea',
+    },
+
+    'flights.missingFlightNumber': {
+      'en': 'Flight number',
+      'es': 'Número de vuelo',
+      'fr': 'Numéro de vol',
+      'de': 'Flugnummer',
+      'it': 'Numero di volo',
+      'pt': 'Número do voo',
+    },
+
+    'flights.missingStops': {
+      'en': 'Number of stops',
+      'es': 'Número de escalas',
+      'fr': 'Nombre d’escales',
+      'de': 'Anzahl der Stopps',
+      'it': 'Numero di scali',
+      'pt': 'Número de escalas',
+    },
+
+    'flights.missingConnections': {
+      'en': 'Connecting airports',
+      'es': 'Aeropuertos de conexión',
+      'fr': 'Aéroports de correspondance',
+      'de': 'Umsteigeflughäfen',
+      'it': 'Aeroporti di scalo',
+      'pt': 'Aeroportos de conexão',
+    },
+
+    'flights.missingLegDetails': {
+      'en': 'Details of each individual flight',
+      'es': 'Detalles de cada vuelo',
+      'fr': 'Détail de chaque vol',
+      'de': 'Details zu jedem einzelnen Flug',
+      'it': 'Dettagli di ogni singolo volo',
+      'pt': 'Detalhes de cada voo',
+    },
+
+    'flights.missingPrice': {
+      'en': 'Price',
+      'es': 'Precio',
+      'fr': 'Prix',
+      'de': 'Preis',
+      'it': 'Prezzo',
+      'pt': 'Preço',
+    },
+
+    'flights.airportChange': {
+      'en': 'Airport change: {from} → {to}',
+      'es': 'Cambio de aeropuerto: {from} → {to}',
+      'fr': 'Changement d’aéroport : {from} → {to}',
+      'de': 'Flughafenwechsel: {from} → {to}',
+      'it': 'Cambio di aeroporto: {from} → {to}',
+      'pt': 'Troca de aeroporto: {from} → {to}',
+    },
+
+    'flights.airportChangeSemantics': {
+      'en': 'Airport change from {from} to {to}',
+      'es': 'Cambio de aeropuerto de {from} a {to}',
+      'fr': 'Changement d’aéroport de {from} à {to}',
+      'de': 'Flughafenwechsel von {from} nach {to}',
+      'it': 'Cambio di aeroporto da {from} a {to}',
+      'pt': 'Troca de aeroporto de {from} para {to}',
+    },
+
+    'flights.overnight': {
+      'en': 'Overnight',
+      'es': 'Nocturna',
+      'fr': 'De nuit',
+      'de': 'Über Nacht',
+      'it': 'Notturno',
+      'pt': 'Noturna',
+    },
+
+    'flights.timesUnavailable': {
+      'en': 'Departure and arrival times unavailable',
+      'es': 'Horas de salida y llegada no disponibles',
+      'fr': 'Heures de départ et d’arrivée non disponibles',
+      'de': 'Abflug- und Ankunftszeiten nicht verfügbar',
+      'it': 'Orari di partenza e arrivo non disponibili',
+      'pt': 'Horários de partida e chegada indisponíveis',
+    },
+
+    'flights.departureTimeUnavailable': {
+      'en': 'Departure time unavailable',
+      'es': 'Hora de salida no disponible',
+      'fr': 'Heure de départ non disponible',
+      'de': 'Abflugzeit nicht verfügbar',
+      'it': 'Orario di partenza non disponibile',
+      'pt': 'Horário de partida indisponível',
+    },
+
+    'flights.arrivalTimeUnavailable': {
+      'en': 'Arrival time unavailable',
+      'es': 'Hora de llegada no disponible',
+      'fr': 'Heure d’arrivée non disponible',
+      'de': 'Ankunftszeit nicht verfügbar',
+      'it': 'Orario di arrivo non disponibile',
+      'pt': 'Horário de chegada indisponível',
+    },
+
+    'flights.someTimesUnavailable': {
+      'en': 'Some departure or arrival times were not provided for this fare.',
+      'es': 'No se indicaron algunas horas de salida o llegada para esta tarifa.',
+      'fr': 'Certaines heures de départ ou d’arrivée n’ont pas été fournies pour ce tarif.',
+      'de': 'Für diesen Tarif wurden einige Abflug- oder Ankunftszeiten nicht angegeben.',
+      'it': 'Alcuni orari di partenza o arrivo non sono stati indicati per questa tariffa.',
+      'pt': 'Alguns horários de partida ou chegada não foram informados para esta tarifa.',
+    },
+
+    'flights.airlineCodeLabel': {
+      'en': 'Airline {code}',
+      'es': 'Aerolínea {code}',
+      'fr': 'Compagnie {code}',
+      'de': 'Fluggesellschaft {code}',
+      'it': 'Compagnia {code}',
+      'pt': 'Companhia {code}',
+    },
+
+    'flights.oneStop': {
+      'en': '1 stop',
+      'es': '1 escala',
+      'fr': '1 escale',
+      'de': '1 Stopp',
+      'it': '1 scalo',
+      'pt': '1 escala',
+    },
+
+    'flights.stopsUnknown': {
+      'en': 'Stops unavailable',
+      'es': 'Escalas no disponibles',
+      'fr': 'Escales non disponibles',
+      'de': 'Stopps nicht verfügbar',
+      'it': 'Scali non disponibili',
+      'pt': 'Escalas indisponíveis',
+    },
+
+    'flights.airlineUnavailable': {
+      'en': 'Airline unavailable',
+      'es': 'Aerolínea no disponible',
+      'fr': 'Compagnie non disponible',
+      'de': 'Fluggesellschaft nicht verfügbar',
+      'it': 'Compagnia non disponibile',
+      'pt': 'Companhia indisponível',
+    },
+
+    'flights.flightNumber': {
+      'en': 'Flight {n}',
+      'es': 'Vuelo {n}',
+      'fr': 'Vol {n}',
+      'de': 'Flug {n}',
+      'it': 'Volo {n}',
+      'pt': 'Voo {n}',
+    },
+
+    'flights.priceUnavailable': {
+      'en': 'Price unavailable',
+      'es': 'Precio no disponible',
+      'fr': 'Prix non disponible',
+      'de': 'Preis nicht verfügbar',
+      'it': 'Prezzo non disponibile',
+      'pt': 'Preço indisponível',
+    },
+
+    'flights.airportUnavailable': {
+      'en': 'Airport unavailable',
+      'es': 'Aeropuerto no disponible',
+      'fr': 'Aéroport non disponible',
+      'de': 'Flughafen nicht verfügbar',
+      'it': 'Aeroporto non disponibile',
+      'pt': 'Aeroporto indisponível',
+    },
+
+    'flights.routeUnavailable': {
+      'en': 'Route details are unavailable for this fare.',
+      'es': 'Los detalles de la ruta no están disponibles para esta tarifa.',
+      'fr': 'Les détails de l’itinéraire ne sont pas disponibles pour ce tarif.',
+      'de': 'Für diesen Tarif sind keine Streckendetails verfügbar.',
+      'it': 'I dettagli della rotta non sono disponibili per questa tariffa.',
+      'pt': 'Os detalhes da rota não estão disponíveis para esta tarifa.',
+    },
+
+    'flights.durationHM': {
+      'en': '{h}h {m}m',
+      'es': '{h} h {m} min',
+      'fr': '{h} h {m} min',
+      'de': '{h} Std. {m} Min.',
+      'it': '{h} h {m} min',
+      'pt': '{h} h {m} min',
+    },
+
+    'flights.durationH': {
+      'en': '{h}h',
+      'es': '{h} h',
+      'fr': '{h} h',
+      'de': '{h} Std.',
+      'it': '{h} h',
+      'pt': '{h} h',
+    },
+
+    'flights.durationM': {
+      'en': '{m}m',
+      'es': '{m} min',
+      'fr': '{m} min',
+      'de': '{m} Min.',
+      'it': '{m} min',
+      'pt': '{m} min',
+    },
+
+    'flights.flightTime': {
+      'en': 'Flight time {d}',
+      'es': 'Tiempo de vuelo {d}',
+      'fr': 'Durée de vol {d}',
+      'de': 'Flugzeit {d}',
+      'it': 'Durata del volo {d}',
+      'pt': 'Tempo de voo {d}',
+    },
+
+    'flights.showDetails': {
+      'en': 'Show details',
+      'es': 'Ver detalles',
+      'fr': 'Voir les détails',
+      'de': 'Details anzeigen',
+      'it': 'Mostra dettagli',
+      'pt': 'Ver detalhes',
+    },
+
+    'flights.hideDetails': {
+      'en': 'Hide details',
+      'es': 'Ocultar detalles',
+      'fr': 'Masquer les détails',
+      'de': 'Details ausblenden',
+      'it': 'Nascondi dettagli',
+      'pt': 'Ocultar detalhes',
+    },
+
+    'flights.outbound': {
+      'en': 'Outbound',
+      'es': 'Ida',
+      'fr': 'Aller',
+      'de': 'Hinflug',
+      'it': 'Andata',
+      'pt': 'Ida',
+    },
+
+    'flights.returnJourney': {
+      'en': 'Return',
+      'es': 'Vuelta',
+      'fr': 'Retour',
+      'de': 'Rückflug',
+      'it': 'Ritorno',
+      'pt': 'Volta',
+    },
+
+    'flights.layover': {
+      'en': 'Layover',
+      'es': 'Escala',
+      'fr': 'Escale',
+      'de': 'Umstieg',
+      'it': 'Scalo',
+      'pt': 'Escala',
+    },
+
+    'flights.layoverIn': {
+      'en': 'Layover in {p}',
+      'es': 'Escala en {p}',
+      'fr': 'Escale à {p}',
+      'de': 'Umstieg in {p}',
+      'it': 'Scalo a {p}',
+      'pt': 'Escala em {p}',
+    },
+
+    'flights.layoverTimeUnavailable': {
+      'en': 'duration unavailable',
+      'es': 'duración no disponible',
+      'fr': 'durée non disponible',
+      'de': 'Dauer nicht verfügbar',
+      'it': 'durata non disponibile',
+      'pt': 'duração indisponível',
+    },
+
+    'flights.arrivesDaysLater': {
+      'en': 'Arrives {n} day(s) later',
+      'es': 'Llega {n} día(s) después',
+      'fr': 'Arrivée {n} jour(s) plus tard',
+      'de': 'Ankunft {n} Tag(e) später',
+      'it': 'Arrivo {n} giorno/i dopo',
+      'pt': 'Chega {n} dia(s) depois',
+    },
+
+    'flights.openBookingPage': {
+      'en': 'Open booking page',
+      'es': 'Abrir página de reserva',
+      'fr': 'Ouvrir la page de réservation',
+      'de': 'Buchungsseite öffnen',
+      'it': 'Apri la pagina di prenotazione',
+      'pt': 'Abrir página de reserva',
+    },
+
+    'flights.continueTo': {
+      'en': 'Continue to {p}',
+      'es': 'Continuar en {p}',
+      'fr': 'Continuer sur {p}',
+      'de': 'Weiter zu {p}',
+      'it': 'Continua su {p}',
+      'pt': 'Continuar em {p}',
+    },
+
+    'flights.bookingOpenFailed': {
+      'en': 'Could not open the booking page.',
+      'es': 'No se pudo abrir la página de reserva.',
+      'fr': 'Impossible d’ouvrir la page de réservation.',
+      'de': 'Die Buchungsseite konnte nicht geöffnet werden.',
+      'it': 'Impossibile aprire la pagina di prenotazione.',
+      'pt': 'Não foi possível abrir a página de reserva.',
+    },
+
+    'flights.sortBy': {
+      'en': 'Sort by',
+      'es': 'Ordenar por',
+      'fr': 'Trier par',
+      'de': 'Sortieren nach',
+      'it': 'Ordina per',
+      'pt': 'Ordenar por',
+    },
+
+    'flights.sortPrice': {
+      'en': 'Lowest price',
+      'es': 'Precio más bajo',
+      'fr': 'Prix le plus bas',
+      'de': 'Niedrigster Preis',
+      'it': 'Prezzo più basso',
+      'pt': 'Menor preço',
+    },
+
+    'flights.sortDeparture': {
+      'en': 'Earliest departure',
+      'es': 'Salida más temprana',
+      'fr': 'Départ le plus tôt',
+      'de': 'Früheste Abreise',
+      'it': 'Prima partenza',
+      'pt': 'Partida mais cedo',
+    },
+
+    'flights.directOnly': {
+      'en': 'Direct only',
+      'es': 'Solo directos',
+      'fr': 'Vols directs',
+      'de': 'Nur Direktflüge',
+      'it': 'Solo diretti',
+      'pt': 'Só diretos',
+    },
+
+    'flights.noDirectFlights': {
+      'en': 'No direct flights',
+      'es': 'No hay vuelos directos',
+      'fr': 'Aucun vol direct',
+      'de': 'Keine Direktflüge',
+      'it': 'Nessun volo diretto',
+      'pt': 'Nenhum voo direto',
+    },
+
+    'flights.noDirectFlightsDescription': {
+      'en': 'Turn off the direct-only filter to see flights with stops.',
+      'es': 'Desactiva el filtro de vuelos directos para ver vuelos con escalas.',
+      'fr': 'Désactivez le filtre « Vols directs » pour voir les vols avec escales.',
+      'de': 'Deaktiviere den Direktflug-Filter, um Flüge mit Stopps zu sehen.',
+      'it': 'Disattiva il filtro dei voli diretti per vedere i voli con scali.',
+      'pt': 'Desative o filtro de voos diretos para ver voos com escalas.',
+    },
+
+    'flights.showAllFlights': {
+      'en': 'Show all flights',
+      'es': 'Ver todos los vuelos',
+      'fr': 'Voir tous les vols',
+      'de': 'Alle Flüge anzeigen',
+      'it': 'Mostra tutti i voli',
+      'pt': 'Ver todos os voos',
+    },
+
+    'flights.showingOf': {
+      'en': '{shown} of {n} flights shown',
+      'es': 'Se muestran {shown} de {n} vuelos',
+      'fr': '{shown} vols affichés sur {n}',
+      'de': '{shown} von {n} Flügen angezeigt',
+      'it': '{shown} voli mostrati su {n}',
+      'pt': '{shown} de {n} voos exibidos',
+    },
+
+    'flights.searchFailed': {
+      'en': 'Search failed',
+      'es': 'La búsqueda falló',
+      'fr': 'La recherche a échoué',
+      'de': 'Suche fehlgeschlagen',
+      'it': 'Ricerca non riuscita',
+      'pt': 'A pesquisa falhou',
+    },
+
     // ============================================================
     // CAR SEARCH
     // ============================================================

@@ -9,7 +9,13 @@ import '../../core/design/glass/glass_background.dart';
 import '../../core/preferences/app_preferences.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/trip_dates.dart';
+import '../../core/utils/itinerary_integrity.dart';
+import '../../core/l10n/ai_presentation_strings.dart';
+import '../../widgets/status_message.dart';
 import '../../routes/app_routes.dart';
+import '../../data/destinations.dart';
+import '../../models/trip_model.dart';
+import '../trip_details.dart';
 
 class ItineraryScreen extends StatelessWidget {
   final Map<String, dynamic> tripData;
@@ -406,6 +412,23 @@ class ItineraryScreen extends StatelessWidget {
                   _buildSectionHeading(context),
 
                   const SizedBox(height: 28),
+
+                  // Part of the stored itinerary cannot be read: say so,
+                  // without inventing content or blaming the AI.
+                  if (ItineraryIntegrity.inspect(trip['itinerary'])
+                      .hasProblems) ...[
+                    StatusMessage(
+                      key: const Key('itinerary-incomplete-notice'),
+                      kind: StatusKind.info,
+                      title: context.trPresentation(
+                        'itinerary.incompleteTitle',
+                      ),
+                      message: context.trPresentation(
+                        'itinerary.incompleteBody',
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                  ],
 
                   if (itinerary.isEmpty)
                     _buildEmptyItinerary(context),
@@ -1252,19 +1275,44 @@ class ItineraryScreen extends StatelessWidget {
   // ACTION BUTTONS
   // ============================================================
 
+  /// The saved trip's id, when the itinerary carries a valid one.
+  int? get _editableTripId {
+    final raw = trip['id'] ?? trip['tripId'];
+    final id = raw is int ? raw : int.tryParse(raw?.toString() ?? '');
+    return id != null && id > 0 ? id : null;
+  }
+
+  /// Edits the trip that was just generated, in place: the itinerary is
+  /// replaced by Trip Details for this trip, which opens its existing edit
+  /// sheet (`PATCH /api/trips/<id>`). It never goes back to the planner,
+  /// which can only create a new trip.
+  void _editTrip(BuildContext context) {
+    final model = TripModel.fromJson(trip);
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => TripDetailsScreen(
+          trip: model,
+          openEditOnStart: true,
+        ),
+      ),
+    );
+  }
+
   Widget _buildActionButtons(BuildContext context) {
     final colors = context.triporaColors;
     final scheme = Theme.of(context).colorScheme;
+    // Without a saved trip id there is nothing to edit: no button.
+    final canEdit = _editableTripId != null;
 
     return Column(
       children: [
+        if (canEdit) ...[
         SizedBox(
           width: double.infinity,
           height: 52,
           child: OutlinedButton.icon(
-            onPressed: () {
-              Navigator.pop(context);
-            },
+            key: const Key('itinerary-edit-trip'),
+            onPressed: () => _editTrip(context),
             icon: const Icon(
               Icons.edit_outlined,
               size: 18,
@@ -1290,6 +1338,7 @@ class ItineraryScreen extends StatelessWidget {
         ),
 
         const SizedBox(height: 12),
+        ],
 
         SizedBox(
           width: double.infinity,
@@ -1364,7 +1413,9 @@ class ItineraryScreen extends StatelessWidget {
   // ============================================================
 
   void _openFlightSearch(BuildContext context) {
-    final d = destination(context);
+    // The stored destination, never the translated "Your Destination"
+    // fallback, normalized to the city the flight lookup can resolve.
+    final d = flightSearchDestination(trip['destination']);
     final origin = _stringValue(trip['origin']);
 
     // The generated trip is already persisted server-side by
@@ -1514,4 +1565,30 @@ class _Activity {
     required this.title,
     required this.description,
   });
+}
+
+/// The destination to prefill in flight search for a trip destination.
+///
+/// The backend's location lookup only matches a city or airport name; a
+/// trailing ", Country" makes it fail (see
+/// backend/services/travelpayouts_service.py, resolve_city_to_iata). So:
+/// 1. a catalogue destination ("Rio de Janeiro, Brazil") gives its city;
+/// 2. other text with a comma gives the trimmed text before the first
+///    comma;
+/// 3. text without a comma is kept as is (trimmed);
+/// 4. null, empty or whitespace-only gives '' (no prefill is sent).
+String flightSearchDestination(Object? rawDestination) {
+  final text = (rawDestination ?? '').toString().trim();
+  if (text.isEmpty) return '';
+
+  final lower = text.toLowerCase();
+  for (final destination in destinations) {
+    if (destination.fullName.toLowerCase() == lower) {
+      return destination.city;
+    }
+  }
+
+  final comma = text.indexOf(',');
+  if (comma < 0) return text;
+  return text.substring(0, comma).trim();
 }

@@ -5,6 +5,7 @@ import '../../core/design/glass/glass_background.dart';
 import '../../core/design/glass/glass_tokens.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/l10n/app_localizations.dart';
+import '../../core/network/ai_error.dart';
 import '../../core/utils/logger.dart';
 import '../../models/expense_model.dart';
 import '../../models/trip_model.dart';
@@ -119,7 +120,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       if (!mounted) return;
 
       setState(() {
-        _error = error.toString();
+        _error = _expenseErrorMessage(error);
       });
     } finally {
       if (mounted) {
@@ -223,7 +224,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       if (!mounted) return;
 
       _showMessage(
-        error.toString(),
+        _expenseErrorMessage(error),
         isError: true,
       );
     }
@@ -286,7 +287,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       if (!mounted) return;
 
       _showMessage(
-        error.toString(),
+        _expenseErrorMessage(error),
         isError: true,
       );
     }
@@ -336,13 +337,27 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
 
       if (!mounted) return;
 
+      // updateTrip can rebuild the itinerary with the AI: show only the
+      // central localized message, never raw exception text.
       _showMessage(
-        error is AiBusyException
-            ? context.tr('planner.aiBusy')
-            : error.toString(),
+        context.aiErrorMessage(error),
         isError: true,
       );
     }
+  }
+
+  /// Text for a failed expense load, save or delete. ExpenseService's own
+  /// messages (`Exception: <text>`) are kept, as on Trip Details. A network
+  /// failure (http's ClientException carries the API URL) or any other
+  /// error gets the central localized message, never raw exception text.
+  String _expenseErrorMessage(Object error) {
+    if (!isNetworkFailure(error)) {
+      final message = error.toString();
+      if (message.startsWith('Exception: ')) {
+        return message.substring('Exception: '.length);
+      }
+    }
+    return context.aiErrorMessage(error);
   }
 
   void _showMessage(
@@ -540,7 +555,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
                 ),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.white,
-                  foregroundColor: colors.textPrimary,
+                  foregroundColor: const Color(0xFF0B1220),
                   elevation: 0,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12),
