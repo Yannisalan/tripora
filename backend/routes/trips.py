@@ -15,7 +15,10 @@ from models.trip import Trip
 from models.user import User
 from routes.auth import VALID_CURRENCIES, VALID_LANGUAGES
 from routes.rates import convert_cost_from_usd
-from routes.weather import get_forecast_for_generation
+from routes.weather import (
+    get_forecast_for_generation,
+    invalidate_trip_weather,
+)
 from services.client_errors import (
     INVALID_SESSION_MESSAGE,
     ClientValidationError,
@@ -722,6 +725,15 @@ def update_trip(trip_id):
             trip.start_date != payload["start_date_obj"]
             or trip.end_date != payload["end_date_obj"]
         )
+
+        # A stored forecast belongs to the old destination / dates: drop it
+        # so neither the weather screen nor the itinerary rebuild below can
+        # reuse it. Rolled back together with the update on failure.
+        if dates_changed or (
+            (trip.destination or "").strip()
+            != (payload["destination"] or "").strip()
+        ):
+            invalidate_trip_weather(trip_id)
 
         trip.destination = payload["destination"]
         trip.start_date = payload["start_date_obj"]

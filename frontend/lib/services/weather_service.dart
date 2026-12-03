@@ -13,13 +13,22 @@ import '../core/network/api_client.dart';
 ///
 /// Concurrent calls for the same trip are collapsed onto a single backend
 /// request (a shared in-flight future), because the weather screen can be
-/// mounted twice in quick succession and previously fired two simultaneous
-/// Open-Meteo fetches that exhausted the free-tier daily limit.
+/// mounted twice in quick succession and would otherwise fire two
+/// simultaneous forecast fetches. Home hero and Trip Weather share this
+/// cache, so they always show the same forecast.
+///
+/// When the backend or the weather provider (OpenWeather, called only by the
+/// backend) is temporarily unavailable, the last forecast received for the
+/// trip is returned instead, marked `stale: true`, if it is at most
+/// [staleMaxAge] old and was not invalidated.
 class WeatherService {
   WeatherService._();
 
   static const String baseUrl = AppConfig.apiBaseUrl;
   static const Duration ttl = Duration(minutes: 30);
+
+  /// Oldest forecast shown when a refresh fails (see class docs).
+  static const Duration staleMaxAge = Duration(hours: 24);
 
   /// Max time to wait for the backend. The Render free tier spins down
   /// after inactivity, so a cold start can take tens of seconds; without
@@ -127,12 +136,16 @@ class WeatherService {
         'WEATHER FETCH ERROR: timeout after '
         '${requestTimeout.inSeconds}s for $uri',
       );
+      final stale = _staleFallback(tripId, generation);
+      if (stale != null) return stale;
       throw Exception(
         'Weather request timed out. The server may be starting up — '
         'please try again.',
       );
     } catch (error) {
       debugPrint('WEATHER FETCH ERROR: network failure for $uri: $error');
+      final stale = _staleFallback(tripId, generation);
+      if (stale != null) return stale;
       throw Exception(
         'Could not reach the weather service. Check your connection and '
         'try again.',
@@ -154,6 +167,8 @@ class WeatherService {
         'WEATHER FETCH ERROR: HTTP ${response.statusCode} for $uri '
         'body=${response.body.length > 500 ? response.body.substring(0, 500) : response.body}',
       );
+      final stale = _staleFallback(tripId, generation);
+      if (stale != null) return stale;
       throw Exception(
         'Weather service is temporarily unavailable '
         '(HTTP ${response.statusCode}).',
@@ -161,6 +176,14 @@ class WeatherService {
     }
 
     final decoded = _decode(response.body);
+
+    // The provider is down and the backend has nothing recent either: keep
+    // showing the forecast this device already has.
+    if (decoded['available'] != true &&
+        decoded['reason'] == 'forecast_unavailable') {
+      final stale = _staleFallback(tripId, generation);
+      if (stale != null) return stale;
+    }
 
     // Invalidated while this request ran: the answer may describe the old
     // destination or dates. Its own caller still gets it; it is never
@@ -175,6 +198,17 @@ class WeatherService {
   // ----------------------------------------------------------
   // HELPERS
   // ----------------------------------------------------------
+
+  /// The last available forecast for [tripId], marked `stale`, when it is
+  /// recent enough and no invalidation happened since [generation].
+  /// Never replaces the cache entry.
+  static Map<String, dynamic>? _staleFallback(int tripId, int generation) {
+    if ((_generation[tripId] ?? 0) != generation) return null;
+    final entry = _cache[tripId];
+    if (entry == null || entry.data['available'] != true) return null;
+    if (DateTime.now().difference(entry.fetchedAt) > staleMaxAge) return null;
+    return {...entry.data, 'stale': true};
+  }
 
   static Map<String, dynamic> _decode(String body) {
     if (body.trim().isEmpty) {

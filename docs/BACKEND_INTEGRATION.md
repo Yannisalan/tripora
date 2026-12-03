@@ -19,7 +19,7 @@ Flask API (Render web service, gunicorn, wsgi:app)
    ├─ Redis (optional, rate limits)
    ├─ Groq            → itinerary generation and activity swaps
    ├─ Travelpayouts   → flight prices and city/airport lookup
-   ├─ Open-Meteo      → geocoding and daily forecasts
+   ├─ OpenWeather     → geocoding and 5-day forecasts (only weather provider)
    ├─ Frankfurter     → currency exchange rates
    ├─ Duffel          → stays/cars search (backend only; see §5)
    └─ SMTP or Resend  → verification and password-reset e-mail
@@ -107,17 +107,58 @@ loading copy).
   and is cleared on logout.
 
 **Weather.**
-- Backend (`routes/weather.py`): geocodes the destination with Open-Meteo,
-  fetches daily forecasts, and stores them in the `weather_cache` table for
-  30 minutes, keyed by trip and matched against the trip's destination and
-  dates. Open-Meteo forecasts reach only 16 days ahead (today + 15), so the
-  response can be `available: false` with a `reason` (`no_destination`,
-  `missing_dates`, `trip_ended`, `geocoding_failed`, …). On an Open-Meteo 429
-  a cached forecast is returned with `stale: true` when one exists.
+- Provider: OpenWeather only, free plan, called only by the backend with
+  `OPENWEATHER_API_KEY` (`services/openweather_service.py`). Endpoints:
+  Geocoding `/geo/1.0/direct`, 5-day / 3-hour forecast `/data/2.5/forecast`
+  (`units=metric`), and current weather `/data/2.5/weather` (implemented, not
+  called by any screen). One Call 3.0 is not used.
+- Geocoding: up to 5 results. A country qualifier ("Paris, France",
+  "Roma, Italia", "Munich, Allemagne", "Bora Bora, Polynésie française") is
+  sent as an ISO code. Country and territory names are recognised in English,
+  French, German, Spanish, Italian and Portuguese, ignoring case and accents
+  (`services/country_codes.py`, `services/country_names_i18n.py`). A state
+  qualifier narrows the results. When the matches are distinct places more
+  than 50 km apart, the answer is `reason: ambiguous_destination` and the
+  app asks for the country; no city is guessed.
+- A destination that is only a country or territory ("Japan", "Allemagne")
+  answers `reason: country_only_destination`, and the app asks for a city.
+  No OpenWeather request is made, and no country or capital coordinates are
+  substituted. City-states named like their country (Singapore, Monaco,
+  Vatican City, San Marino, Luxembourg, Djibouti, Hong Kong, Macau,
+  Gibraltar) are geocoded as cities.
+- Forecast: the 3-hour slots are grouped into days in the destination's
+  local time (`city.timezone`). Each day reports max/min temperature, the
+  most severe condition as `icon`, max `pop` as a percentage and max wind in
+  km/h. A trailing day with fewer than 4 slots is dropped.
+- Window: about 5 days ahead. A trip that starts later than today + 5
+  answers `reason: forecast_not_yet_available` without any OpenWeather
+  request. A longer trip gets the forecast days plus `dates.unavailableFrom`
+  / `unavailableTo`, and the app labels those days "Forecast not available
+  yet". No weather is ever invented. Itinerary generation receives only the
+  forecast days, and the prompt makes no weather assumption for the others.
+- Caches. In memory, per worker: geocoding 30 days per normalized
+  destination (not-found / ambiguous: 24 h); forecast 60 min per 0.01°
+  cell, shared by every trip and screen; current weather 10 min; failures
+  60 s. A per-key lock lets one request fetch while identical concurrent
+  requests wait for it. Persistent: the `weather_cache` table (per trip, 60
+  min, matched against destination and dates). Its stored coordinates spare
+  a restarted worker the geocoding call. The row is deleted when the trip's
+  destination or dates change.
+- Failures (missing key, timeout, HTTP error, malformed body): a forecast at
+  most 24 h old is served with `stale: true` when one exists; otherwise
+  `reason: forecast_unavailable`. The key is never returned or logged.
+- Other reasons: `no_destination`, `missing_dates`, `trip_ended`,
+  `geocoding_failed`.
+- Privacy: the policy (Section 3) states that the trip destination and its
+  coordinates are sent to OpenWeather, without name, email or account
+  details.
 - Frontend (`services/weather_service.dart`): in-memory cache per trip,
   30 minutes, with concurrent calls sharing one request; 25 s timeout. A
   confirmed change of a trip's destination or dates drops that trip's cached
-  forecast; an older in-flight answer is never cached afterwards.
+  forecast; an older in-flight answer is never cached afterwards. When a
+  refresh fails (timeout, network, 5xx, or `forecast_unavailable`), the last
+  forecast up to 24 h old is shown with `stale: true`. Home hero and Trip
+  Weather share this cache.
 - Condition labels are translated on the client from the backend's `icon`
   code (`core/l10n/weather_strings.dart`); unknown codes show the backend's
   `label`.
@@ -207,13 +248,14 @@ Render's Environment tab only.
 | CORS / proxy | `CORS_ORIGINS`, `TRUSTED_PROXY_HOPS` |
 | AI | `GROQ_API_KEY` (required: the itinerary service refuses to start without it) |
 | Travel | `TRAVELPAYOUTS_API_KEY` (also accepted: `TRAVELPAYOUTS_API_TOKEN`, `TRAVELPAYOUTS_TOKEN`, `TRAVELPAYOUTS_KEY`), `DUFFEL_API_TOKEN` |
+| Weather | `OPENWEATHER_API_KEY` (optional: unset means weather shows as unavailable; itineraries still generate) |
 | E-mail | SMTP: `MAIL_HOST`, `MAIL_PORT`, `MAIL_USER`, `MAIL_PASSWORD`, `MAIL_FROM`, `MAIL_FROM_NAME`, `MAIL_USE_TLS`, `MAIL_USE_SSL`; or Resend: `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `RESEND_FROM_NAME` |
 | Rate limits | `RATE_LIMIT_ENABLED`, `RATE_LIMIT_FAILURE_MODE`, `REDIS_URL`, `REDIS_RETRY_SECONDS`, `RATE_LIMIT_*_LIMIT` / `_WINDOW` |
 | Bot protection | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_ALLOWED_HOSTNAMES`, `TURNSTILE_ENABLED`, `TURNSTILE_TIMEOUT_SECONDS` |
 | Admin | `MFA_ENCRYPTION_KEY`, `ADMIN_SESSION_IDLE_MINUTES`, `ADMIN_SESSION_MAX_HOURS`, `ADMIN_API_TOKEN`, `ADMIN_LEGACY_TOKEN_ENABLED` |
 | Runtime | `TRIPORA_ENV`, `LOG_LEVEL`, `FLASK_DEBUG`, `REQUEST_LOGGING_ENABLED` |
 
-Free external services used without a key: Open-Meteo, Frankfurter and the
+Free external services used without a key: Frankfurter and the
 Travelpayouts autocomplete endpoint.
 
 **Local development safety.** `backend/.env` may contain production

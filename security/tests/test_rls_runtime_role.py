@@ -90,11 +90,16 @@ def world(pg_app, monkeypatch):
     a refresh token and an attributed activity-log row."""
     import routes.weather as weather
 
-    monkeypatch.setattr(weather, "_geocode_destination",
-                        lambda d: (d, "PT", 38.72, -9.14))
-    monkeypatch.setattr(weather, "_fetch_forecast", lambda *a, **k: (
-        [{"date": (date.today() + timedelta(days=2)).isoformat(),
-          "tempMax": 20, "tempMin": 12, "code": 1}], False))
+    from services.openweather_service import ForecastResult, GeoResult
+
+    monkeypatch.setattr(
+        weather.openweather, "resolve_destination",
+        lambda d: GeoResult("ok", location={
+            "name": d, "country": "PT", "state": "",
+            "latitude": 38.72, "longitude": -9.14}))
+    monkeypatch.setattr(weather.openweather, "get_daily_forecast", lambda *a, **k: (
+        ForecastResult([{"date": (date.today() + timedelta(days=2)).isoformat(),
+                         "tempMax": 20, "tempMin": 12, "icon": "clear"}])))
 
     client = pg_app.test_client()
     users = {}

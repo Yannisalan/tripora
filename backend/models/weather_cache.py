@@ -9,17 +9,21 @@ class WeatherCache(db.Model):
     Replaces the previous in-memory ``_cache`` dict in ``routes/weather.py`` so
     forecasts survive Render restarts/cold starts (Free tier spins the service
     down on inactivity). One row per trip, upserted on every successful fetch
-    from Open-Meteo.
+    from OpenWeather (the only weather provider).
 
     Two read paths consume it:
 
     - **fresh hit** — the row's ``fetched_at`` is within the 30-minute TTL and
       the stored destination/date window matches the trip, so the cached
-      response is served without hitting Open-Meteo.
-    - **stale fallback** — when Open-Meteo answers HTTP 429 (free-tier daily
-      rate limit) and a previous forecast exists for the same trip/window, that
-      older forecast is returned with ``stale: true`` instead of failing the
-      whole call with ``forecast_unavailable``.
+      response is served without hitting OpenWeather.
+    - **stale fallback** — when OpenWeather cannot answer (rate limit,
+      timeout, HTTP or body error) and a forecast for the same trip,
+      destination and dates is at most 24 hours old, it is returned with
+      ``stale: true`` instead of failing with ``forecast_unavailable``.
+
+    The row is deleted when the trip's destination or dates change. Its stored
+    ``location`` also lets a restarted worker skip geocoding the destination
+    again.
 
     Like ``activity_logs`` this table is intentionally not under Row-Level
     Security: it is owned and written by the app role, is only ever read after

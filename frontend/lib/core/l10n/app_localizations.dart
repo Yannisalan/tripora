@@ -2312,12 +2312,12 @@ class AppLocalizations {
     // ============================================================
 
     'weather.attribution': {
-      'en': 'Weather data by Open-Meteo',
-      'es': 'Datos meteorológicos de Open-Meteo',
-      'fr': 'Données météo par Open-Meteo',
-      'de': 'Wetterdaten von Open-Meteo',
-      'it': 'Dati meteo di Open-Meteo',
-      'pt': 'Dados meteorológicos da Open-Meteo',
+      'en': 'Weather data by OpenWeather',
+      'es': 'Datos meteorológicos de OpenWeather',
+      'fr': 'Données météo par OpenWeather',
+      'de': 'Wetterdaten von OpenWeather',
+      'it': 'Dati meteo di OpenWeather',
+      'pt': 'Dados meteorológicos da OpenWeather',
     },
     'weather.refresh': {
       'en': 'Refresh',

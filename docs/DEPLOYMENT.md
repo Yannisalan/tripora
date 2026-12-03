@@ -54,6 +54,8 @@ Free-tier production stack:
      stay/car travel search fail closed)
    - `TRAVELPAYOUTS_API_KEY` = `…` (server-only; flight prices fail closed when
      unset)
+   - `OPENWEATHER_API_KEY` = your OpenWeather key (server-only). See
+     "Weather: OpenWeather" below.
 
 5. On first deploy, run migrations **once** against the production DB. Do this
    **after** the web service is up. Either:
@@ -462,6 +464,31 @@ Expense tracker. No server config is required. Expense rows are RLS-protected
 and owned by the trip's owner.
 
 ---
+
+### Weather: OpenWeather
+
+OpenWeather is Tripora's only weather provider. Only the backend calls it; the
+key never reaches Flutter or Vercel.
+
+1. Render dashboard → the Tripora backend web service → **Environment**.
+2. **Add Environment Variable**:
+   - Key: `OPENWEATHER_API_KEY`
+   - Value: paste the key from your OpenWeather account page (API keys).
+     Never put it in the repository, in Vercel or in `--dart-define`.
+3. Save. Render redeploys with the new value. Remove any old weather-provider
+   variable if one exists; none is required by the code.
+4. Check: open a trip that starts within the next 5 days → Weather. If the key
+   is missing or invalid, the screen shows "Weather forecast is temporarily
+   unavailable" and the logs show `OPENWEATHER_API_KEY is not set` or
+   `HTTP 401`. The key is never logged.
+
+Plan and usage: it uses only free-plan endpoints (Geocoding, 5-day / 3-hour
+forecast, current weather); One Call 3.0 is not used. Forecasts reach about 5
+days ahead. Caching keeps usage low. Each new destination is geocoded once
+per 30 days. Each place gets at most one forecast request per 60 minutes per
+worker; the Procfile runs 2 workers. A trip that starts beyond the forecast
+window costs no request. Check your plan's current call limits on your
+OpenWeather account page.
 
 ## 3. Frontend — Vercel (free)
 
