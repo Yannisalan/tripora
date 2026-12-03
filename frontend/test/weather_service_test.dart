@@ -10,7 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///
 /// [WeatherService.baseUrl] is a compile-time constant, so the backend call is
 /// intercepted with [HttpOverrides] and every real HTTP request is counted to
-/// assert how often the (mocked) Open-Meteo-backed endpoint is hit.
+/// assert how often the (mocked) OpenWeather-backed endpoint is hit.
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 

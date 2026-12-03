@@ -128,7 +128,11 @@ class PrivacyContent {
       'We only share your information with service providers that help us '
       'operate (for example, email delivery, hosting, and database providers) '
       'and with third-party travel providers when you opt in to those '
-      'features. We do not share it for advertising purposes.',
+      'features. We do not share it for advertising purposes.'
+      '\n\n'
+      'To provide weather forecasts, our servers send your trip destination '
+      'and its corresponding geographical coordinates to OpenWeather. These '
+      'requests do not include your name, email address, or account details.',
     ),
     LegalSection(
       '4. Third-Party AI Processing',

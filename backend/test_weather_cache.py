@@ -1,13 +1,12 @@
 """Tests for the persistent weather cache and the HTTP-429 stale fallback.
 
-Covers the three behaviours introduced for the Open-Meteo free-tier daily
-rate-limit problem:
+Covers the persistent per-trip cache in front of OpenWeather:
 
 1. A successful forecast is persisted to the ``weather_cache`` table and a
-   fresh (<= 30 min) cache hit serves the stored payload without calling
-   Open-Meteo again.
-2. When Open-Meteo answers HTTP 429 and a prior forecast exists for the same
-   trip/window (even an older one), the endpoint serves it with
+   fresh (<= 60 min) cache hit serves the stored payload without calling
+   OpenWeather again.
+2. When OpenWeather answers HTTP 429 and a forecast at most 24 hours old
+   exists for the same trip/destination/dates, the endpoint serves it with
    ``available: true`` + ``stale: true`` instead of ``forecast_unavailable``.
 3. A 429 with no prior forecast still returns the original
    ``forecast_unavailable`` response unchanged.
@@ -18,12 +17,13 @@ The routes decorate their view with ``@jwt_required()`` (a factory) and look
 the trip up through the ORM, so - following the pattern in
 ``test_travel_routes.py`` - the JWT factory is replaced with a pass-through
 before importing ``routes.weather`` and the trip lookup / geocoder are stubbed
-with in-process fakes. ``requests.get`` (the only Open-Meteo call) is stubbed
-per test.
+with in-process fakes. ``requests.get`` in ``services.openweather_service``
+(the only OpenWeather call site) is stubbed per test; no real API quota is
+used.
 """
 
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import flask_jwt_extended
@@ -32,6 +32,8 @@ from flask import Flask
 
 from config.database import db
 from models.weather_cache import WeatherCache
+from services import openweather_service as ow
+from services.openweather_service import GeoResult
 
 
 # ------------------------------------------------------------
@@ -39,7 +41,7 @@ from models.weather_cache import WeatherCache
 # ------------------------------------------------------------
 
 class FakeResponse:
-    """Stand-in for a ``requests.Response`` from Open-Meteo."""
+    """Stand-in for a ``requests.Response`` from OpenWeather."""
 
     def __init__(self, status_code, payload=None, text="", url=""):
         self.status_code = status_code
@@ -54,15 +56,22 @@ class FakeResponse:
 
 
 def _success_payload():
+    """OpenWeather 5-day forecast body for Tokyo (+9h), local days
+    2026-09-20 .. 2026-09-24 (8 three-hour slots each)."""
+    start = datetime(2026, 9, 19, 15)  # 2026-09-20 00:00 in Tokyo, as UTC
     return {
-        "daily": {
-            "time": ["2026-09-24"],
-            "weather_code": [1],
-            "temperature_2m_max": [25.0],
-            "temperature_2m_min": [18.0],
-            "precipitation_probability_max": [10],
-            "wind_speed_10m_max": [12.0],
-        }
+        "list": [
+            {
+                "dt": int((start + timedelta(hours=3 * i))
+                          .replace(tzinfo=timezone.utc).timestamp()),
+                "main": {"temp_min": 18.0, "temp_max": 25.0},
+                "weather": [{"id": 801, "description": "few clouds"}],
+                "pop": 0.1,
+                "wind": {"speed": 3.0},
+            }
+            for i in range(40)
+        ],
+        "city": {"name": "Tokyo", "country": "JP", "timezone": 9 * 3600},
     }
 
 
@@ -106,10 +115,15 @@ def _build_app(monkeypatch, uri):
         "_get_owned_trip",
         lambda trip_id, user_id: _fake_trip(),
     )
+    ow.reset_caches()
+    monkeypatch.setenv("OPENWEATHER_API_KEY", "test-key")
     monkeypatch.setattr(
-        weather_module,
-        "_geocode_destination",
-        lambda destination: ("Tokyo", "Japan", 35.6895, 139.69171),
+        weather_module.openweather,
+        "resolve_destination",
+        lambda destination: GeoResult("ok", location={
+            "name": "Tokyo", "country": "JP", "state": "",
+            "latitude": 35.6895, "longitude": 139.69171,
+        }),
     )
 
     app = Flask(__name__)
@@ -179,10 +193,10 @@ def test_fresh_cache_hit_serves_stored_payload_without_provider(
     stored = _seed_cache(app, weather_module)
 
     def _no_network(*args, **kwargs):  # pragma: no cover - guard
-        raise AssertionError("Open-Meteo must not be called on a fresh cache hit")
+        raise AssertionError("OpenWeather must not be called on a fresh cache hit")
 
-    monkeypatch.setattr(weather_module, "_geocode_destination", _no_network)
-    monkeypatch.setattr(weather_module.requests, "get", _no_network)
+    monkeypatch.setattr(weather_module.openweather, "resolve_destination", _no_network)
+    monkeypatch.setattr(ow.requests, "get", _no_network)
 
     client = app.test_client()
     resp = client.get("/api/trips/23/weather")
@@ -202,14 +216,15 @@ def test_429_serves_stale_forecast_with_stale_flag(app_and_weather, monkeypatch)
     app, weather_module = app_and_weather
     stored = _seed_cache(app, weather_module)
 
-    # Age the row beyond the 30-minute TTL: the fallback must ignore TTL.
+    # Age the row beyond the 60-minute TTL (but within the 24-hour stale
+    # limit): the fallback must ignore the TTL.
     with app.app_context():
         row = weather_module._cache_row(23)
         row.fetched_at = datetime.utcnow() - timedelta(hours=6)
         db.session.commit()
 
     monkeypatch.setattr(
-        weather_module.requests,
+        ow.requests,
         "get",
         lambda *args, **kwargs: FakeResponse(429, text="Daily API request limit exceeded"),
     )
@@ -230,7 +245,7 @@ def test_429_without_prior_forecast_returns_forecast_unavailable(
     app, weather_module = app_and_weather
 
     monkeypatch.setattr(
-        weather_module.requests,
+        ow.requests,
         "get",
         lambda *args, **kwargs: FakeResponse(429, text="Daily API request limit exceeded"),
     )
@@ -263,7 +278,7 @@ def test_429_with_forecast_for_a_different_window_is_not_served(
         ),
     )
     monkeypatch.setattr(
-        weather_module.requests,
+        ow.requests,
         "get",
         lambda *args, **kwargs: FakeResponse(429, text="Daily API request limit exceeded"),
     )
@@ -284,7 +299,7 @@ def test_successful_fetch_persists_forecast(app_and_weather, monkeypatch):
     app, weather_module = app_and_weather
 
     monkeypatch.setattr(
-        weather_module.requests,
+        ow.requests,
         "get",
         lambda *args, **kwargs: FakeResponse(200, payload=_success_payload()),
     )
@@ -297,7 +312,7 @@ def test_successful_fetch_persists_forecast(app_and_weather, monkeypatch):
     assert body["available"] is True
     assert body["cached"] is False
     assert "stale" not in body  # fresh fetch, not stale
-    assert len(body["forecast"]) == 1
+    assert [d["date"] for d in body["forecast"]] == ["2026-09-24"]
 
     row = None
     with app.app_context():
@@ -333,13 +348,13 @@ def test_cache_survives_restart(tmp_path, monkeypatch):
         cached = weather2._cache_get_fresh(
             23, "Tokyo, Japan", date(2026, 9, 24), date(2026, 9, 24)
         )
-        stale = weather2._cache_get_stale_forecast(
-            23, date(2026, 9, 24), date(2026, 9, 24)
+        stale = weather2._cache_get_stale(
+            23, "Tokyo, Japan", date(2026, 9, 24), date(2026, 9, 24)
         )
 
     assert cached is not None
     assert cached["forecast"] == [{"date": "2026-09-24"}]
-    assert stale == [{"date": "2026-09-24"}]
+    assert stale["forecast"] == [{"date": "2026-09-24"}]
 
 
 # ------------------------------------------------------------
@@ -355,8 +370,8 @@ def test_generation_reads_persistent_cache_without_provider(
     def _no_network(*args, **kwargs):  # pragma: no cover - guard
         raise AssertionError("generation must be served from the cache")
 
-    monkeypatch.setattr(weather_module, "_geocode_destination", _no_network)
-    monkeypatch.setattr(weather_module.requests, "get", _no_network)
+    monkeypatch.setattr(weather_module.openweather, "resolve_destination", _no_network)
+    monkeypatch.setattr(ow.requests, "get", _no_network)
 
     with app.app_context():
         forecast = weather_module.get_forecast_for_generation(
@@ -376,7 +391,7 @@ def test_generation_429_falls_back_to_stale_forecast(
     stored = _seed_cache(app, weather_module)
 
     monkeypatch.setattr(
-        weather_module.requests,
+        ow.requests,
         "get",
         lambda *args, **kwargs: FakeResponse(429, text="Daily API request limit exceeded"),
     )

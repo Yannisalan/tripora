@@ -270,6 +270,21 @@ class Config:
     TRAVELPAYOUTS_API_KEY = os.getenv("TRAVELPAYOUTS_API_KEY", "")
 
     # ============================================================
+    # OPENWEATHER (WEATHER FORECASTS, ANY LOGGED-IN USER)
+    # ============================================================
+    #
+    # Server-only API key for OpenWeather, Tripora's only weather provider
+    # (Geocoding API, 5-day / 3-hour forecast, current weather; free plan).
+    # It is never exposed to the client, never returned or logged, and is
+    # read at request time by ``services.openweather_service``. An
+    # empty/unset value makes the weather endpoint report
+    # ``forecast_unavailable`` (itineraries are still generated, without
+    # weather).
+    # ------------------------------------------------------------
+
+    OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY", "")
+
+    # ============================================================
     # RATE LIMITING
     # ============================================================
     #
@@ -526,7 +541,7 @@ class Config:
             "csp_report": cls._bucket(R, R_W, 60, 60),
             # ---- platform-wide AI ceiling (key: "global") ----
             "AI_GLOBAL": cls._bucket(AIG, AIG_W, 300, 3600),
-            # ---- weather forecast (Open-Meteo, read-heavy) ----
+            # ---- weather forecast (OpenWeather, read-heavy) ----
             "weather.get_trip_weather": cls._bucket(R, R_W, 60, 60),
             # ---- default buckets ----
             # Applied by app.enforce_rate_limits to any endpoint that has no

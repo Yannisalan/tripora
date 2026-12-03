@@ -893,6 +893,8 @@ Interests: {interests}
     activities on dry, mild days and indoor ones on rainy or very hot
     days (e.g. max temperature >= 32 C or rain probability >= 50%).
     Do not mention the weather in every activity description.
+    Dates without a forecast line have no forecast yet: make no weather
+    assumptions for them and never invent temperatures or conditions.
 
 {correction_message}
 """

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import '../../core/l10n/app_localizations.dart';
+import '../../core/l10n/weather_availability_strings.dart';
 import '../../core/l10n/weather_strings.dart';
 import '../../core/design/glass/glass_background.dart';
 import '../../core/design/glass/glass_surface.dart';
@@ -11,18 +12,24 @@ import '../../core/theme/app_theme.dart';
 import '../../models/trip_model.dart';
 import '../../services/weather_service.dart';
 
-/// Displays the Open-Meteo forecast for a trip.
+/// Displays the OpenWeather forecast for a trip.
 ///
 /// Fetches from `GET /api/trips/<id>/weather`.
 /// The backend handles geocoding + forecast, so no API key is needed
 /// in Flutter.
 ///
+/// The forecast reaches about 5 days ahead. Trip days beyond it are shown
+/// as "Forecast not available yet"; no weather is invented for them.
+///
 /// States:
 /// loading
-/// success
+/// success (with an optional not-yet-available range for later days)
 /// no-dates
 /// no-destination
 /// geocoding-failed
+/// ambiguous-destination
+/// country-only-destination (a city is needed)
+/// forecast-not-yet-available
 /// forecast-unavailable
 /// trip-ended
 /// network-error
@@ -368,6 +375,7 @@ class _TripWeatherScreenState extends State<TripWeatherScreen> {
 
     IconData icon;
     Color iconColor;
+    var text = message;
 
     switch (reason) {
       case 'missing_dates':
@@ -388,6 +396,29 @@ class _TripWeatherScreenState extends State<TripWeatherScreen> {
       case 'trip_ended':
         icon = Icons.check_circle_outline;
         iconColor = appStatus.success;
+        break;
+
+      case 'ambiguous_destination':
+        icon = Icons.location_searching;
+        iconColor = appStatus.warning;
+        text = context.trWeatherAvailability(
+          'weatherAvailability.ambiguous',
+        );
+        break;
+
+      case 'country_only_destination':
+        icon = Icons.location_city_outlined;
+        iconColor = appStatus.warning;
+        text = context.trWeatherAvailability(
+          'weatherAvailability.countryOnly',
+        );
+        break;
+
+      case 'forecast_not_yet_available':
+        icon = Icons.schedule_outlined;
+        iconColor = colors.textMuted;
+        text = '${context.trWeatherAvailability('weatherAvailability.notYet')}\n'
+            '${context.trWeatherAvailability('weatherAvailability.notYetDetail')}';
         break;
 
       default:
@@ -411,8 +442,8 @@ class _TripWeatherScreenState extends State<TripWeatherScreen> {
           ),
           const SizedBox(height: 16),
           Text(
-            message.isNotEmpty
-                ? message
+            text.isNotEmpty
+                ? text
                 : context.tr('weather.unavailable'),
             textAlign: TextAlign.center,
             style: TextStyle(
@@ -464,6 +495,12 @@ class _TripWeatherScreenState extends State<TripWeatherScreen> {
 
     final forecastEnd =
         dates['forecastEnd'] as String? ?? '';
+
+    final unavailableFrom =
+        dates['unavailableFrom'] as String? ?? '';
+
+    final unavailableTo =
+        dates['unavailableTo'] as String? ?? '';
 
     final currency =
         AppPreferences.instance.currency;
@@ -563,6 +600,15 @@ class _TripWeatherScreenState extends State<TripWeatherScreen> {
                 currency,
                 lang,
               ),
+            ),
+
+          // Later trip days are beyond the forecast window.
+          if (forecast.isNotEmpty && unavailableFrom.isNotEmpty)
+            _buildNotYetAvailable(
+              context,
+              unavailableFrom,
+              unavailableTo,
+              lang,
             ),
 
           const SizedBox(height: 24),
@@ -791,6 +837,70 @@ class _TripWeatherScreenState extends State<TripWeatherScreen> {
   // ---------------------------------------------------------------------------
   // EMPTY FORECAST
   // ---------------------------------------------------------------------------
+
+  // ---------------------------------------------------------------------------
+  // DAYS BEYOND THE FORECAST WINDOW
+  // ---------------------------------------------------------------------------
+
+  Widget _buildNotYetAvailable(
+    BuildContext context,
+    String from,
+    String to,
+    String lang,
+  ) {
+    final colors = context.triporaColors;
+    final range = from == to || to.isEmpty
+        ? _formatDate(from, lang)
+        : '${_formatDate(from, lang)} – ${_formatDate(to, lang)}';
+
+    return GlassSurface(
+      key: const ValueKey('weather-not-yet-available'),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      borderRadius: BorderRadius.circular(GlassRadius.sm),
+      child: Row(
+        children: [
+          Icon(
+            Icons.schedule_outlined,
+            color: colors.textMuted,
+            size: 28,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  range,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: colors.textMuted,
+                  ),
+                ),
+                Text(
+                  context.trWeatherAvailability('weatherAvailability.notYet'),
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: colors.textPrimary,
+                  ),
+                ),
+                Text(
+                  context.trWeatherAvailability(
+                    'weatherAvailability.notYetDetail',
+                  ),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: colors.textMuted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _buildEmptyForecast(
     BuildContext context,
