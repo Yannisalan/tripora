@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -5,6 +6,15 @@ import 'package:http/http.dart' as http;
 import '../core/auth/token_store.dart';
 import '../core/config/app_config.dart';
 import 'trip_service.dart';
+
+/// Outcome of a successful verification-code resend request.
+enum ResendResult {
+  /// A new code was e-mailed (the previous one no longer works).
+  sent,
+
+  /// The account is already verified: nothing was sent.
+  alreadyVerified,
+}
 
 /// Outcome of a silent session refresh.
 enum RefreshResult {
@@ -753,22 +763,72 @@ class AuthService {
     );
   }
 
-  /// Asks the backend to email a new verification code.
+  /// How long a resend request may take before it counts as a network
+  /// failure (the backend sends the e-mail inside the request).
+  static Duration resendTimeout = const Duration(seconds: 20);
+
+  /// Asks the backend to email a new verification code
+  /// (`POST /api/auth/verify-email/resend`, signed-in session required).
   ///
-  /// Returns the number of seconds to wait before another resend is allowed
-  /// (0 when the request succeeded and no wait is known).
-  Future<int> resendVerificationEmail() async {
-    final headers = await getAuthHeaders();
+  /// Returns [ResendResult.sent] when a new code was e-mailed, or
+  /// [ResendResult.alreadyVerified] when the server answers 200 with
+  /// `alreadyVerified: true` (verified elsewhere; nothing was sent).
+  /// Every failure throws [EmailVerificationException] with a
+  /// machine-readable code:
+  ///
+  /// * `resend_cooldown` / `resend_limited` / `rate_limited` (HTTP 429) —
+  ///   with [EmailVerificationException.retryAfterSeconds] from the server;
+  /// * `unauthorized` — no usable session (sign in again);
+  /// * `network` — no answer (offline, timeout, server unreachable);
+  /// * `delivery_unavailable` (HTTP 503) / `resend_failed` — server side.
+  ///
+  /// All limits are enforced by the server; this only reports them.
+  Future<ResendResult> resendVerificationEmail() async {
+    final Map<String, String> headers;
+    try {
+      headers = await getAuthHeaders();
+    } catch (_) {
+      throw const EmailVerificationException(
+        code: 'unauthorized',
+        message: 'You are not signed in.',
+      );
+    }
 
-    final response = await http.post(
-      Uri.parse('$baseUrl/api/auth/verify-email/resend'),
-      headers: headers,
-    );
+    final http.Response response;
+    try {
+      response = await http
+          .post(
+            Uri.parse('$baseUrl/api/auth/verify-email/resend'),
+            headers: headers,
+          )
+          .timeout(resendTimeout);
+    } catch (_) {
+      // TimeoutException, http.ClientException (incl. "Failed to fetch"),
+      // SocketException: never surface the raw text (it carries the URL).
+      throw const EmailVerificationException(
+        code: 'network',
+        message: 'Could not reach Tripora.',
+      );
+    }
 
-    final decoded = _decodeResponse(response);
+    Map<String, dynamic> decoded;
+    try {
+      decoded = _decodeResponse(response);
+    } catch (_) {
+      decoded = <String, dynamic>{};
+    }
 
     if (response.statusCode == 200) {
-      return 0;
+      return decoded['alreadyVerified'] == true
+          ? ResendResult.alreadyVerified
+          : ResendResult.sent;
+    }
+
+    if (response.statusCode == 401) {
+      throw EmailVerificationException(
+        code: 'unauthorized',
+        message: decoded['message']?.toString() ?? 'Please sign in again.',
+      );
     }
 
     if (response.statusCode == 429) {
@@ -778,15 +838,20 @@ class AuthService {
                 '',
           ) ??
           60;
+      final error = decoded['error']?.toString();
       throw EmailVerificationException(
-        code: 'resend_cooldown',
+        code: (error == 'resend_cooldown' || error == 'resend_limited')
+            ? error!
+            : 'rate_limited',
         message: decoded['message']?.toString() ?? 'Please wait.',
-        retryAfterSeconds: retry,
+        retryAfterSeconds: retry < 1 ? 1 : retry,
       );
     }
 
     throw EmailVerificationException(
-      code: decoded['error']?.toString() ?? 'resend_failed',
+      code: response.statusCode == 503
+          ? 'delivery_unavailable'
+          : (decoded['error']?.toString() ?? 'resend_failed'),
       message: decoded['message']?.toString() ??
           'Could not send a new code right now.',
     );

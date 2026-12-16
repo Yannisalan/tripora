@@ -154,7 +154,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
       Navigator.of(context).pushNamedAndRemoveUntil(
         AppRoutes.verifyEmail,
         (route) => false,
-        arguments: email,
+        // A code was just e-mailed: the server's 60 s resend cooldown runs.
+        arguments: {'email': email, 'codeJustSent': true},
       );
     } catch (error) {
       if (!mounted) return;
