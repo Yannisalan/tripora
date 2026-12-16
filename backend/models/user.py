@@ -115,6 +115,25 @@ class User(db.Model):
         nullable=True,
     )
 
+    # Optimistic-concurrency counter for the verification-code state. Every
+    # change of that state (resend claim / release / install, registration,
+    # verification, password reset) increments it, so a request that read an
+    # older value can never win a conditional update later (no ABA).
+    email_verification_version = db.Column(
+        db.Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+
+    # Set while a resend e-mail is in flight (claim); NULL otherwise. A
+    # claim whose expiry has passed (worker killed mid-send) may be taken
+    # over. Never used as the cooldown: that is email_verification_sent_at.
+    email_verification_claim_expires_at = db.Column(
+        db.DateTime,
+        nullable=True,
+    )
+
     # ========================================================
     # AUTHORIZATION ROLE
     # ========================================================

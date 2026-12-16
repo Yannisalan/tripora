@@ -80,8 +80,19 @@ class AppRoutes {
 
       verifyEmail: (context) {
         final arguments = ModalRoute.of(context)?.settings.arguments;
+        // Registration passes {'email', 'codeJustSent': true} (the server
+        // has just sent a code); sign-in passes the e-mail only, and the
+        // unverified-redirect passes nothing: the server then decides when
+        // a new code may be sent.
+        if (arguments is Map) {
+          return VerifyEmailScreen(
+            email: arguments['email']?.toString(),
+            codeJustSent: arguments['codeJustSent'] == true,
+          );
+        }
         return VerifyEmailScreen(
           email: arguments is String ? arguments : null,
+          codeJustSent: false,
         );
       },
 

@@ -317,7 +317,8 @@ def test_trp09_password_change_enforces_minimum_length(client):
 
 def test_trp10_spoofed_forwarded_for_does_not_reset_login_budget(client, production_limits):
     statuses = []
-    for i in range(15):
+    # More attempts than the per-IP login budget (20 / 10 min).
+    for i in range(25):
         resp = client.post(
             "/api/auth/login",
             json={"email": "x@example.com", "password": "wrong-pass"},
@@ -413,7 +414,10 @@ def test_every_configured_bucket_names_a_real_endpoint(app, monkeypatch):
     #   AI_GLOBAL          - platform-wide AI ceiling, keyed "global".
     #   auth.login_account - per-account (e-mail-keyed) login throttle (F3),
     #                        applied inside the login route, counting failures.
-    NON_ENDPOINT_BUCKETS = {"AI_GLOBAL", "auth.login_account"}
+    #   email.recipient(_daily) - per-inbox account e-mail budget, applied in
+    #                        routes/auth.py before any account e-mail is sent.
+    NON_ENDPOINT_BUCKETS = {"AI_GLOBAL", "auth.login_account",
+                            "email.recipient", "email.recipient_daily"}
 
     stale = {
         name for name in configured

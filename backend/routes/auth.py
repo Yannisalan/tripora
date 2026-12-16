@@ -7,7 +7,8 @@ import uuid
 from datetime import datetime, timedelta
 from flask import Blueprint, jsonify, request
 
-from sqlalchemy import func, update
+from sqlalchemy import func, inspect, null, update
+from sqlalchemy.exc import IntegrityError
 
 from werkzeug.security import (
     check_password_hash,
@@ -48,7 +49,7 @@ from models.admin_security import (
     AdminSession,
 )
 from models.expense import Expense
-from services import bot_protection, turnstile
+from services import alerting, bot_protection, turnstile
 from services.client_errors import INVALID_SESSION_MESSAGE
 from services.rate_limiter import (
     limiter,
@@ -108,6 +109,11 @@ INVALID_LOGIN_MESSAGE = "Invalid email or password."
 VERIFY_CODE_LIFETIME_MINUTES = 30
 VERIFY_MAX_ATTEMPTS = 5
 VERIFY_RESEND_COOLDOWN_SECONDS = 60
+# How long a resend claim (e-mail in flight) blocks other resends. Longer
+# than the gunicorn worker timeout (120 s), so by the time a claim expires
+# its request has finished or its worker was killed; only then may another
+# request take the claim over.
+VERIFY_RESEND_CLAIM_SECONDS = 150
 # Minimum gap between "someone tried to register with your address" notices
 # sent to an existing account, so the register endpoint cannot be used to
 # flood a victim's inbox.
@@ -203,20 +209,46 @@ def _hash_reset_token(raw_token):
     ).hexdigest()
 
 
-def _issue_verification_code(user, now=None):
+def _new_verification_code():
+    """Return ``(code, code_hash)``. Hashing is slow on purpose, so callers
+    that hold a database transaction should compute this BEFORE opening it."""
+    code = _new_numeric_code()
+    return code, generate_password_hash(code)
+
+
+def _issue_verification_code(user, now=None, prepared=None):
     """Install a fresh verification code on ``user`` and return it.
 
     Only the hash is stored. Any previous code stops working.
-    The caller commits and sends.
+    The caller commits and sends. ``prepared`` is an optional
+    ``(code, code_hash)`` from ``_new_verification_code()``.
     """
     now = now or datetime.utcnow()
-    code = _new_numeric_code()
-    user.email_verification_code_hash = generate_password_hash(code)
+    code, code_hash = prepared or _new_verification_code()
+    user.email_verification_code_hash = code_hash
     user.email_verification_expires_at = now + timedelta(
         minutes=VERIFY_CODE_LIFETIME_MINUTES
     )
     user.email_verification_attempts = 0
     user.email_verification_sent_at = now
+    # New verification state: any in-flight resend claim is now stale.
+    # For an existing row the increment is computed by the database against
+    # the live row (SET version = coalesce(version, 0) + 1), never from the
+    # value this request read earlier: a resend may have claimed (bumped the
+    # version) between that read and this write, and a Python-side "+ 1"
+    # would then write the resend's claimed version back, letting the stale
+    # resend install over this newer code (or move the version backwards).
+    # A new, not yet inserted account starts at 1.
+    if inspect(user).persistent:
+        user.email_verification_version = (
+            func.coalesce(User.email_verification_version, 0) + 1
+        )
+    else:
+        user.email_verification_version = 1
+    # SQL NULL, not Python None: if this request read "no claim", assigning
+    # None would look unchanged to the ORM and be left out of the UPDATE, so
+    # a claim a concurrent resend took after that read would survive.
+    user.email_verification_claim_expires_at = null()
     return code
 
 
@@ -236,6 +268,69 @@ def _revoke_all_sessions(user_id, now=None):
         {UserRefreshToken.revoked_at: now or datetime.utcnow()},
         synchronize_session=False,
     )
+
+
+# ---- Per-recipient account e-mail budget ---------------------------------
+# Every account e-mail (verification code, password-reset code, "someone tried
+# to register with your address" notice) draws from ONE budget per inbox, kept
+# in the shared rate limiter (Redis when configured), so the public forms
+# cannot be used to flood someone's mailbox or burn the provider quota, from
+# any number of IPs. Keyed by a keyed HMAC of the canonical address: the raw
+# address is never a limiter key or logged.
+EMAIL_RECIPIENT_BUCKET = "email.recipient"
+EMAIL_RECIPIENT_DAILY_BUCKET = "email.recipient_daily"
+
+# Providers that ignore dots in the local part.
+_DOT_INSENSITIVE_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
+
+
+def canonical_recipient(email):
+    """Return the inbox an address delivers to, for budgeting only.
+
+    ``Victim+1@Gmail.com`` and ``v.i.c.t.i.m@googlemail.com`` land in the same
+    inbox as ``victim@gmail.com``; counting them separately would let one
+    inbox be flooded through aliases. The stored account address is never
+    changed by this.
+    """
+    value = str(email or "").strip().lower()
+    local, sep, domain = value.rpartition("@")
+    if not sep:
+        return value
+    local = local.split("+", 1)[0]
+    if domain in _DOT_INSENSITIVE_DOMAINS:
+        local = local.replace(".", "")
+        domain = "gmail.com"
+    return "{}@{}".format(local, domain)
+
+
+def _recipient_key(email):
+    message = ("email-recipient:v1:" + canonical_recipient(email)).encode("utf-8")
+    return hmac.new(
+        Config.login_rate_limit_hmac_key(), message, hashlib.sha256,
+    ).hexdigest()
+
+
+def _allow_account_email(email):
+    """Count one account e-mail to ``email``'s inbox.
+
+    Returns ``(allowed, retry_after_seconds)``. Never raises. An unexpected
+    limiter error suppresses the e-mail (fails closed for sending only; the
+    request itself still succeeds).
+    """
+    key = _recipient_key(email)
+    try:
+        limiter.check(EMAIL_RECIPIENT_BUCKET, key)
+        limiter.check(EMAIL_RECIPIENT_DAILY_BUCKET, key)
+    except RateLimitExceeded as exc:
+        retry = max(1, int(exc.reset_at) - int(time.time()))
+        return False, retry
+    except RateLimitUnavailable:
+        logger.warning("Recipient e-mail budget unavailable; e-mail suppressed.")
+        return False, 30
+    except Exception:  # noqa: BLE001 - never break the request
+        logger.exception("Recipient e-mail budget check failed; e-mail suppressed.")
+        return False, 30
+    return True, 0
 
 
 def email_unverified_response():
@@ -683,6 +778,13 @@ def register():
 
         now = datetime.utcnow()
         password_hash = generate_password_hash(password)
+        # Also hashed before the first query: under a signup burst the
+        # connection (and, for a re-registration, the row lock that the
+        # UPDATE takes from flush until commit) is then held only for the
+        # short read/write, not for a slow hash. The read itself takes no
+        # lock (no SELECT ... FOR UPDATE); concurrent verification, password
+        # reset and resend are handled by the conditional UPDATE below.
+        prepared_code = _new_verification_code()
 
         existing_user = User.query.filter_by(
             email=email
@@ -699,10 +801,12 @@ def register():
             ):
                 existing_user.email_verification_sent_at = now
                 db.session.commit()
-                try:
-                    send_existing_account_notice(existing_user.email)
-                except Exception:
-                    logger.error("Existing-account notice delivery failed.")
+                if _allow_account_email(existing_user.email)[0]:
+                    try:
+                        send_existing_account_notice(existing_user.email)
+                    except Exception:
+                        logger.error("Existing-account notice delivery failed.")
+                        alerting.record(alerting.EMAIL_FAILURE)
             else:
                 db.session.rollback()
             logger.info("Register attempt for an existing account.")
@@ -719,12 +823,47 @@ def register():
         # requires a signed-in session).
 
         if existing_user is not None:
+            # One conditional UPDATE, re-checked by the database against the
+            # live row. The read above takes no lock: if the owner verified
+            # the address (or reset the password, which also verifies it)
+            # after that read, the row no longer matches and nothing is
+            # changed, so a stale re-registration can never replace the
+            # credentials of a verified account. token_version and
+            # email_verification_version are incremented in SQL, so a
+            # concurrent resend or re-registration cannot cause a lost
+            # update; the claim is cleared (any in-flight resend is stale).
             user = existing_user
-            user.name = name
-            user.password_hash = password_hash
-            user.preferred_language = preferred_language
-            user.preferred_currency = preferred_currency
-            user.token_version = int(user.token_version or 1) + 1
+            code, code_hash = prepared_code
+            replaced = db.session.execute(
+                update(User)
+                .where(
+                    User.id == user.id,
+                    User.email_verified.is_(False),
+                )
+                .values(
+                    name=name,
+                    password_hash=password_hash,
+                    preferred_language=preferred_language,
+                    preferred_currency=preferred_currency,
+                    token_version=func.coalesce(User.token_version, 1) + 1,
+                    email_verification_code_hash=code_hash,
+                    email_verification_expires_at=now + timedelta(
+                        minutes=VERIFY_CODE_LIFETIME_MINUTES
+                    ),
+                    email_verification_attempts=0,
+                    email_verification_sent_at=now,
+                    email_verification_version=func.coalesce(
+                        User.email_verification_version, 0) + 1,
+                    email_verification_claim_expires_at=None,
+                )
+                .execution_options(synchronize_session=False)
+            ).rowcount
+            if replaced != 1:
+                # Verified (or removed) since the read: leave it untouched.
+                db.session.rollback()
+                logger.info("Register attempt for an account verified "
+                            "concurrently; nothing changed.")
+                return generic_response
             _revoke_all_sessions(user.id, now)
         else:
             user = User(
@@ -736,9 +875,28 @@ def register():
                 email_verified=False,
             )
             db.session.add(user)
+            code = _issue_verification_code(user, now, prepared=prepared_code)
 
-        code = _issue_verification_code(user, now)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except IntegrityError:
+            # Two requests for the same NEW address raced: both saw no row and
+            # both inserted; the unique e-mail index let exactly one win. The
+            # winner sends the code. This loser gets the same generic answer
+            # as every other branch (no 500, nothing revealed, no 2nd email).
+            db.session.rollback()
+            if existing_user is not None:
+                raise
+            logger.info("Register: concurrent registration for one address.")
+            return generic_response
+
+        # Per-recipient e-mail budget (shared with password reset and
+        # resend), so the register form cannot flood one inbox. A suppressed
+        # send still answers generically; the code can be re-sent later.
+        if not _allow_account_email(user.email)[0]:
+            logger.info("Register: verification email suppressed "
+                        "(recipient budget spent).")
+            return generic_response
 
         try:
             sent = bool(send_verification_code(user.email, code))
@@ -748,8 +906,10 @@ def register():
             # The account exists; the user can request a new code from the
             # verification screen once delivery works again.
             logger.error("Verification email delivery failed.")
+            alerting.record(alerting.EMAIL_FAILURE)
 
         logger.info("User registered (unverified): %s", user.id)
+        alerting.record(alerting.SIGNUP)
 
         return generic_response
 
@@ -760,6 +920,7 @@ def register():
         logger.exception(
             "Register request failed"
         )
+        alerting.record(alerting.SIGNUP_FAILURE)
 
         return jsonify({
             "success": False,
@@ -1480,6 +1641,19 @@ def forgot_password():
             "message": GENERIC_RESET_MESSAGE,
         }), 200
 
+    # Per-recipient e-mail budget: checked BEFORE the old code is
+    # invalidated, so a flood of reset requests can neither bomb the inbox
+    # nor keep killing a code the real owner is about to use. Only existing
+    # password accounts reach this point and the answer stays generic, so it
+    # reveals nothing about which addresses are registered.
+    if not _allow_account_email(user.email)[0]:
+        logger.info("Forgot-password: email suppressed (recipient budget spent).")
+        db.session.rollback()
+        return jsonify({
+            "success": True,
+            "message": GENERIC_RESET_MESSAGE,
+        }), 200
+
     code = "{:06d}".format(secrets.randbelow(1_000_000))
 
     # Capture what the remaining phases need, then end the read-only lookup
@@ -1541,6 +1715,7 @@ def forgot_password():
 
     if not sent:
         logger.warning("Password reset delivery unavailable.")
+        alerting.record(alerting.EMAIL_FAILURE)
         return jsonify({
             "success": True,
             "message": GENERIC_RESET_MESSAGE,
@@ -1891,6 +2066,9 @@ def reset_password():
                 email_verification_code_hash=None,
                 email_verification_expires_at=None,
                 email_verification_attempts=0,
+                email_verification_version=func.coalesce(
+                    User.email_verification_version, 0) + 1,
+                email_verification_claim_expires_at=None,
                 **_reset_fields_cleared_values(),
             )
             .execution_options(synchronize_session=False)
@@ -2566,6 +2744,9 @@ def verify_email():
             email_verification_code_hash=None,
             email_verification_expires_at=None,
             email_verification_attempts=0,
+            email_verification_version=func.coalesce(
+                User.email_verification_version, 0) + 1,
+            email_verification_claim_expires_at=None,
         )
         .execution_options(synchronize_session=False)
     )
@@ -2618,34 +2799,223 @@ def resend_verification_email():
     if last is not None:
         wait = VERIFY_RESEND_COOLDOWN_SECONDS - (now - last).total_seconds()
         if wait > 0:
-            resp = jsonify({
-                "success": False,
-                "error": "resend_cooldown",
-                "retryAfter": int(wait) + 1,
-                "message": "Please wait a moment before requesting a new code.",
-            })
-            resp.headers["Retry-After"] = str(int(wait) + 1)
-            return resp, 429
+            return _resend_cooldown_response(wait)
 
-    code = _issue_verification_code(user, now)
-    db.session.commit()
+    # Same per-inbox budget as register and password reset.
+    allowed, retry_after = _allow_account_email(user.email)
+    if not allowed:
+        db.session.rollback()
+        resp = jsonify({
+            "success": False,
+            "error": "resend_limited",
+            "retryAfter": retry_after,
+            "message": (
+                "Too many emails were sent to this address. "
+                "Please try again later."
+            ),
+        })
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp, 429
+
+    # ------------------------------------------------------------------
+    # Delivery-safe sequence (the previous code survives a failed send).
+    #
+    # Concurrency token: email_verification_version, an integer that only
+    # ever increases. Every change of the verification state increments it
+    # (claim, release, install; registration, verification, password
+    # reset), so a request that read an older value can never win a
+    # conditional UPDATE afterwards, even if every other column returned to
+    # its old value (no ABA). email_verification_sent_at only records real
+    # deliveries (it drives the cooldown) and is never used as a claim.
+    #
+    # 1. CLAIM  version == observed, unverified, no live claim
+    #           -> version + 1, claim_expires_at = now + CLAIM seconds.
+    #           Committed before the network call; at most one e-mail per
+    #           account is in flight. The current code is not touched.
+    # 2. SEND   the new code (generated and hashed here, not yet stored).
+    # 3a. INSTALL (delivered): version == claimed, still unverified
+    #           -> new hash, expiry, attempts = 0, sent_at = delivery time,
+    #              version + 1, claim cleared.
+    # 3b. RELEASE (not delivered): version == claimed
+    #           -> version + 1, claim cleared. Hash, expiry, attempts and
+    #              sent_at are untouched: the previous code keeps working
+    #              and a retry is allowed at once (request/inbox limits
+    #              still apply).
+    # A worker killed mid-send leaves a claim that expires after
+    # VERIFY_RESEND_CLAIM_SECONDS; it can then be taken over, and the dead
+    # request could never install (its version is stale).
+    # ------------------------------------------------------------------
+    observed_version = int(user.email_verification_version or 0)
+    live_claim = user.email_verification_claim_expires_at
+    recipient = user.email
+    db.session.rollback()   # end the read transaction before any I/O
+
+    if live_claim is not None and live_claim > now:
+        return _resend_in_progress_response(live_claim)
+
+    code = _new_numeric_code()
+    code_hash = generate_password_hash(code)
+
+    claim_at = datetime.utcnow()
+    claimed_version = observed_version + 1
+    try:
+        claimed = db.session.execute(
+            update(User)
+            .where(
+                User.id == user_id,
+                User.email_verified.is_(False),
+                func.coalesce(User.email_verification_version, 0)
+                == observed_version,
+                (
+                    User.email_verification_claim_expires_at.is_(None)
+                    | (User.email_verification_claim_expires_at <= claim_at)
+                ),
+            )
+            .values(
+                email_verification_version=claimed_version,
+                email_verification_claim_expires_at=claim_at + timedelta(
+                    seconds=VERIFY_RESEND_CLAIM_SECONDS
+                ),
+            )
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if claimed != 1:
+            db.session.rollback()
+            return _resend_after_lost_claim(user_id)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception("Verification resend claim failed")
+        return _resend_unavailable_response()
 
     try:
-        sent = bool(send_verification_code(user.email, code))
+        sent = bool(send_verification_code(recipient, code))
     except Exception:
         sent = False
 
     if not sent:
         logger.error("Verification email delivery failed.")
-        return jsonify({
-            "success": False,
-            "message": (
-                "We could not send the email right now. "
-                "Please try again later."
-            ),
-        }), 503
+        alerting.record(alerting.EMAIL_FAILURE)
+        try:
+            db.session.execute(
+                update(User)
+                .where(
+                    User.id == user_id,
+                    User.email_verification_version == claimed_version,
+                )
+                .values(
+                    email_verification_version=claimed_version + 1,
+                    email_verification_claim_expires_at=None,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            db.session.commit()
+        except Exception:
+            # The claim then simply expires after VERIFY_RESEND_CLAIM_SECONDS;
+            # the previous code is still valid either way.
+            db.session.rollback()
+            logger.exception("Verification resend claim release failed")
+        return _resend_unavailable_response()
+
+    delivered_at = datetime.utcnow()
+    try:
+        installed = db.session.execute(
+            update(User)
+            .where(
+                User.id == user_id,
+                User.email_verified.is_(False),
+                User.email_verification_version == claimed_version,
+            )
+            .values(
+                email_verification_code_hash=code_hash,
+                email_verification_expires_at=delivered_at + timedelta(
+                    minutes=VERIFY_CODE_LIFETIME_MINUTES
+                ),
+                email_verification_attempts=0,
+                email_verification_sent_at=delivered_at,
+                email_verification_version=claimed_version + 1,
+                email_verification_claim_expires_at=None,
+            )
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if installed != 1:
+            db.session.rollback()
+            return _resend_after_lost_claim(user_id, delivered=True)
+        db.session.commit()
+    except Exception:
+        # E-mail delivered, database write failed: the e-mailed code is not
+        # active and the previous code still is. The claim stays until it
+        # expires; the user can ask again afterwards.
+        db.session.rollback()
+        logger.exception("Verification resend install failed after delivery")
+        return _resend_unavailable_response()
 
     return jsonify({
         "success": True,
         "message": "A new verification code has been sent.",
     }), 200
+
+
+def _resend_in_progress_response(claim_expires_at):
+    """Another resend for this account is in flight: answer like the
+    cooldown (the client shows a countdown), never send a second e-mail."""
+    remaining = (claim_expires_at - datetime.utcnow()).total_seconds()
+    return _resend_cooldown_response(
+        min(max(remaining, 1), VERIFY_RESEND_COOLDOWN_SECONDS)
+    )
+
+
+def _resend_cooldown_response(wait_seconds):
+    """429 ``resend_cooldown`` with matching body and Retry-After."""
+    retry = max(1, int(wait_seconds) + 1)
+    resp = jsonify({
+        "success": False,
+        "error": "resend_cooldown",
+        "retryAfter": retry,
+        "message": "Please wait a moment before requesting a new code.",
+    })
+    resp.headers["Retry-After"] = str(retry)
+    return resp, 429
+
+
+def _resend_unavailable_response():
+    """503 for a resend that could not be completed (generic, no detail)."""
+    return jsonify({
+        "success": False,
+        "message": (
+            "We could not send the email right now. "
+            "Please try again later."
+        ),
+    }), 503
+
+
+def _resend_after_lost_claim(user_id, delivered=False):
+    """Answer when another change to the account won the race.
+
+    Re-reads the row: verified in the meantime -> the usual
+    ``alreadyVerified`` answer; a concurrent resend / registration holds
+    the slot -> the usual cooldown answer. If this request had already
+    delivered its e-mail, that code was NOT installed (the newer state
+    wins); the answer tells the user to wait and ask again.
+    """
+    user = db.session.get(User, user_id)
+    if user is None:
+        return jsonify({"success": False, "message": "User not found."}), 404
+    if user.email_verified:
+        return jsonify({
+            "success": True,
+            "alreadyVerified": True,
+            "message": "Your email is already verified.",
+        }), 200
+    if delivered:
+        logger.warning("Verification resend superseded after delivery.")
+    now = datetime.utcnow()
+    claim = user.email_verification_claim_expires_at
+    if claim is not None and claim > now:
+        return _resend_in_progress_response(claim)
+    last = user.email_verification_sent_at
+    wait = 1
+    if last is not None:
+        wait = max(1, VERIFY_RESEND_COOLDOWN_SECONDS
+                   - (now - last).total_seconds())
+    return _resend_cooldown_response(wait)

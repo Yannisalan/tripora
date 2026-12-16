@@ -701,14 +701,17 @@ def test_login_budget_is_per_real_client_behind_proxy(app, monkeypatch, producti
     proxied = _proxied_app(monkeypatch, 1)
     c = proxied.test_client()
 
-    def attempt(client_ip, spoof):
-        return c.post("/api/auth/login", json={"email": "z@example.com", "password": "x"},
+    def attempt(client_ip, spoof, email="z@example.com"):
+        return c.post("/api/auth/login", json={"email": email, "password": "x"},
                       headers={"X-Forwarded-For": "{}, {}".format(spoof, client_ip)},
                       environ_base={"REMOTE_ADDR": "10.0.0.1"}).status_code
 
-    first = [attempt("203.0.113.10", "1.1.1.{}".format(i)) for i in range(12)]
+    # More attempts than the per-IP login budget (20 / 10 min).
+    first = [attempt("203.0.113.10", "1.1.1.{}".format(i)) for i in range(25)]
     assert 429 in first                      # rotating the spoofed part does not help
-    assert attempt("203.0.113.11", "x") != 429  # a different real client is unaffected
+    # A different real client is unaffected by that IP's budget. (Another
+    # address: z@ has also spent its per-ACCOUNT budget, which is intended.)
+    assert attempt("203.0.113.11", "x", "other@example.com") != 429
 
 
 # ======================================================================

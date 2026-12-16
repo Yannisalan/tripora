@@ -71,7 +71,11 @@ class GradientButton extends StatelessWidget {
         decoration: BoxDecoration(
           gradient: enabled
               ? gradient
-              : const LinearGradient(colors: [Color(0xFFB7C6DC)]),
+              // Flat grey. A gradient needs at least two colours: a single
+              // colour fails to paint (assertion in debug, error in release).
+              : const LinearGradient(
+                  colors: [Color(0xFFB7C6DC), Color(0xFFB7C6DC)],
+                ),
         ),
         child: InkWell(
           onTap: onPressed,

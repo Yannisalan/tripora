@@ -102,11 +102,23 @@ class TestEnvConfiguration:
         assert b["window"] == 600
 
     def test_default_auth_bucket(self):
-        for ep in ("auth.login", "auth.register", "auth.social_login",
+        for ep in ("auth.register", "auth.social_login",
                    "auth.google_login"):
             b = Config.rate_limit_buckets()[ep]
             assert b["limit"] == AUTH_LIMIT
             assert b["window"] == 600
+
+    def test_default_login_and_session_buckets(self):
+        # Shared addresses (NAT) carry many users: password login and session
+        # upkeep get their own, looser per-IP budgets. Password guessing is
+        # bounded per account (auth.login_account), not per IP.
+        b = Config.rate_limit_buckets()
+        assert b["auth.login"] == {"limit": 20, "window": 600}
+        assert b["auth.refresh"] == {"limit": 60, "window": 600}
+        assert b["auth.logout"] == {"limit": 60, "window": 600}
+        assert b["auth.login_account"] == {"limit": 20, "window": 3600}
+        assert b["email.recipient"] == {"limit": 5, "window": 3600}
+        assert b["email.recipient_daily"] == {"limit": 10, "window": 86400}
 
     def test_default_write_bucket(self):
         for ep in ("trips.update_trip", "trips.delete_trip",
@@ -124,9 +136,11 @@ class TestEnvConfiguration:
         monkeypatch.setattr(settings_mod.Config, "RATE_LIMIT_GENERATE_LIMIT", "100")
         monkeypatch.setattr(settings_mod.Config, "RATE_LIMIT_GENERATE_WINDOW", "120")
         monkeypatch.setattr(settings_mod.Config, "RATE_LIMIT_AUTH_LIMIT", "7")
+        monkeypatch.setattr(settings_mod.Config, "RATE_LIMIT_LOGIN_LIMIT", "9")
         b = Config.rate_limit_buckets()
         assert b["trips.generate_trip"] == {"limit": 100, "window": 120}
-        assert b["auth.login"] == {"limit": 7, "window": 600}
+        assert b["auth.register"] == {"limit": 7, "window": 600}
+        assert b["auth.login"] == {"limit": 9, "window": 600}
 
     def test_invalid_env_falls_back_to_default(self, monkeypatch):
         monkeypatch.setattr(settings_mod.Config, "RATE_LIMIT_GENERATE_LIMIT", "not-a-number")

@@ -8,6 +8,7 @@ import '../../core/design/glass/glass_background.dart';
 import '../../core/design/glass/glass_surface.dart';
 import '../../core/design/glass/glass_tokens.dart';
 import '../../core/l10n/app_localizations.dart';
+import '../../core/l10n/verify_resend_strings.dart';
 import '../../core/theme/app_theme.dart';
 import '../../routes/app_routes.dart';
 import '../../services/auth_service.dart';
@@ -21,17 +22,32 @@ import '../../widgets/gradient_button.dart';
 /// address is verified is always decided by the server's response; the app
 /// never stores its own "verified" flag.
 class VerifyEmailScreen extends StatefulWidget {
-  const VerifyEmailScreen({super.key, this.email});
+  const VerifyEmailScreen({
+    super.key,
+    this.email,
+    this.codeJustSent = true,
+    this.authService,
+  });
 
   /// Address shown in the instructions (display only).
   final String? email;
+
+  /// True right after registration, when the server has just sent a code
+  /// and its own 60 s resend cooldown is running: the button starts locked
+  /// for the same 60 s. When the screen is reached later (sign-in, a 403
+  /// `email_unverified`, app restart) the button starts enabled and the
+  /// server decides: a 429 answer locks it for the time the server gives.
+  final bool codeJustSent;
+
+  /// Injected in tests; defaults to the real service.
+  final AuthService? authService;
 
   @override
   State<VerifyEmailScreen> createState() => _VerifyEmailScreenState();
 }
 
 class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
-  final AuthService _authService = AuthService();
+  late final AuthService _authService = widget.authService ?? AuthService();
   final _formKey = GlobalKey<FormState>();
   final TextEditingController _codeController = TextEditingController();
 
@@ -41,15 +57,22 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   String? _infoMessage;
   String? _email;
 
-  /// Seconds until "send a new code" is allowed again.
-  int _cooldown = 60;
+  /// Seconds until "send a new code" is allowed again (client mirror of the
+  /// server's cooldown; the server enforces it regardless).
+  int _cooldown = 0;
   Timer? _timer;
+
+  /// Client-side resend cooldown after a successful send, matching the
+  /// server's VERIFY_RESEND_COOLDOWN_SECONDS.
+  static const int resendCooldownSeconds = 60;
 
   @override
   void initState() {
     super.initState();
     _email = widget.email;
-    _startCooldown(60);
+    if (widget.codeJustSent) {
+      _startCooldown(resendCooldownSeconds);
+    }
     if (_email == null || _email!.isEmpty) {
       _loadEmail();
     }
@@ -139,6 +162,10 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   }
 
   Future<void> _resend() async {
+    // One request at a time: a second tap in the same frame (before the
+    // disabled button is rebuilt) must not send a second request.
+    if (_isResending || _cooldown > 0) return;
+
     setState(() {
       _isResending = true;
       _errorMessage = null;
@@ -146,31 +173,82 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
     });
 
     try {
-      await _authService.resendVerificationEmail();
+      final result = await _authService.resendVerificationEmail();
       if (!mounted) return;
+      if (result == ResendResult.alreadyVerified) {
+        // Verified elsewhere (another device or tab): nothing was sent, so
+        // no "code sent" message and no countdown; continue into the app.
+        setState(() => _isResending = false);
+        _finish(alreadyVerified: true);
+        return;
+      }
+      // Only the newest code works (the server replaced the old one).
       _codeController.clear();
       setState(() {
         _isResending = false;
         _infoMessage = context.tr('verify.resent');
       });
-      _startCooldown(60);
+      _startCooldown(resendCooldownSeconds);
     } on EmailVerificationException catch (error) {
       if (!mounted) return;
+      if (error.code == 'unauthorized') {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(context.trResend('verifyResend.signInAgain')),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        Navigator.of(context).pushNamedAndRemoveUntil(
+          AppRoutes.login,
+          (route) => false,
+        );
+        return;
+      }
       setState(() {
         _isResending = false;
-        _errorMessage = error.message;
+        _errorMessage = _resendErrorText(error.code);
       });
-      if (error.retryAfterSeconds != null) {
-        _startCooldown(error.retryAfterSeconds!);
+      final retry = error.retryAfterSeconds;
+      if (retry != null && retry > 0) {
+        _startCooldown(retry);
       }
-    } catch (error) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
         _isResending = false;
-        _errorMessage =
-            error.toString().replaceFirst('Exception: ', '').trim();
+        _errorMessage = context.trResend('verifyResend.failed');
       });
     }
+  }
+
+  /// User-facing text for a failed resend. `resend_cooldown` is not an
+  /// error: the countdown on the button already says when to try again.
+  String? _resendErrorText(String code) {
+    switch (code) {
+      case 'resend_cooldown':
+        return null;
+      case 'resend_limited':
+      case 'rate_limited':
+        return context.trResend('verifyResend.tooMany');
+      case 'network':
+        return context.trResend('verifyResend.network');
+      default:
+        return context.trResend('verifyResend.failed');
+    }
+  }
+
+  String _resendLabel() {
+    if (_isResending) return context.trResend('verifyResend.sending');
+    if (_cooldown <= 0) return context.tr('verify.resend');
+    if (_cooldown >= 120) {
+      return context.trResend(
+        'verifyResend.inMinutes',
+        params: {'m': '${(_cooldown / 60).ceil()}'},
+      );
+    }
+    return context.tr('verify.resendIn', params: {'s': '$_cooldown'});
   }
 
   void _finish({bool alreadyVerified = false}) {
@@ -297,22 +375,39 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                           return null;
                         },
                       ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton(
+                          key: const Key('verifyEmailResend'),
+                          onPressed:
+                              (busy || _cooldown > 0) ? null : _resend,
+                          child: Text(_resendLabel()),
+                        ),
+                      ),
                       if (_errorMessage != null) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          _errorMessage!,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
+                        const SizedBox(height: 4),
+                        Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            _errorMessage!,
+                            key: const Key('verifyEmailError'),
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
                           ),
                         ),
                       ],
                       if (_infoMessage != null) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          _infoMessage!,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: colors.textSecondary),
+                        const SizedBox(height: 4),
+                        Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            _infoMessage!,
+                            key: const Key('verifyEmailInfo'),
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: colors.textSecondary),
+                          ),
                         ),
                       ],
                       const SizedBox(height: 20),
@@ -334,17 +429,6 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                         ),
                       ),
                       const SizedBox(height: 12),
-                      TextButton(
-                        onPressed: (busy || _cooldown > 0) ? null : _resend,
-                        child: Text(
-                          _cooldown > 0
-                              ? context.tr(
-                                  'verify.resendIn',
-                                  params: {'s': '$_cooldown'},
-                                )
-                              : context.tr('verify.resend'),
-                        ),
-                      ),
                       Text(
                         context.tr('verify.checkSpam'),
                         textAlign: TextAlign.center,

@@ -95,6 +95,15 @@ READ_ENDPOINTS = {
 }
 
 
+def _alert_redis_failure():
+    """Report a shared-store failure to the early-warning alerts."""
+    try:
+        from services import alerting
+        alerting.record(alerting.REDIS_ERROR, "StorageError")
+    except Exception:  # noqa: BLE001 - never affect rate limiting
+        pass
+
+
 class RateLimitExceeded(Exception):
     """Raised when a request exceeds its bucket's limit."""
 
@@ -264,6 +273,21 @@ class RateLimiter:
         self.retry_seconds = retry_seconds
         self._primary_down_until = 0.0
 
+    def storage_state(self):
+        """'memory' (no shared store), 'connected' or 'unavailable'.
+
+        Pings the shared store with its own short timeouts; never raises.
+        """
+        if isinstance(self.storage, InMemoryRateLimitStorage):
+            return "memory"
+        client = getattr(self.storage, "_client", None)
+        try:
+            if client is not None and client.ping():
+                return "connected"
+        except Exception:  # noqa: BLE001
+            pass
+        return "unavailable"
+
     def _peek_count(self, bucket_name, key, window_start):
         """Read the current window count WITHOUT incrementing it.
 
@@ -303,6 +327,7 @@ class RateLimiter:
                     self.failure_mode,
                     self.retry_seconds,
                 )
+                _alert_redis_failure()
 
         if (
             self.failure_mode == "closed"

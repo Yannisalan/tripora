@@ -19,6 +19,8 @@ from routes.weather import (
     get_forecast_for_generation,
     invalidate_trip_weather,
 )
+from services import alerting
+from services.ai_budget import charge_ai_global
 from services.client_errors import (
     INVALID_SESSION_MESSAGE,
     ClientValidationError,
@@ -407,6 +409,12 @@ def generate_trip():
     # parsing), kept comfortably below the client's 60s request timeout.
     deadline = time.monotonic() + GENERATION_BUDGET_SECONDS
 
+    # Platform-wide AI budget (A01): charged only now, after auth, email
+    # verification, the per-user bucket and input validation.
+    budget_rejection = charge_ai_global()
+    if budget_rejection is not None:
+        return budget_rejection
+
     try:
 
         generated_itinerary = _build_itinerary(
@@ -418,6 +426,7 @@ def generate_trip():
         logger.info("AI itinerary generated successfully for user: %s", user_id)
 
     except AIBusyError as error:
+        alerting.record(alerting.AI_FAILURE, "AIBusyError")
 
         logger.warning("AI busy for user %s: %s", user_id, error)
 
@@ -726,6 +735,15 @@ def update_trip(trip_id):
             or trip.end_date != payload["end_date_obj"]
         )
 
+        # Only a date change rebuilds the itinerary with AI, so only that
+        # edit is charged to the platform-wide AI budget (A01). Charged
+        # before anything is modified, so a rejection leaves the trip as is.
+        if dates_changed:
+            budget_rejection = charge_ai_global()
+            if budget_rejection is not None:
+                db.session.rollback()
+                return budget_rejection
+
         # A stored forecast belongs to the old destination / dates: drop it
         # so neither the weather screen nor the itinerary rebuild below can
         # reuse it. Rolled back together with the update on failure.
@@ -762,6 +780,7 @@ def update_trip(trip_id):
         }), 200
 
     except AIBusyError as error:
+        alerting.record(alerting.AI_FAILURE, "AIBusyError")
         db.session.rollback()
         logger.warning("AI busy updating trip %s: %s", trip_id, error)
         return jsonify({
@@ -814,6 +833,12 @@ def regenerate_trip_itinerary(trip_id):
             "interests": trip.interests or [],
         }
 
+        # Platform-wide AI budget (A01), charged just before the AI call.
+        budget_rejection = charge_ai_global()
+        if budget_rejection is not None:
+            db.session.rollback()
+            return budget_rejection
+
         trip.itinerary = _build_itinerary(
             payload,
             language=preferred_language,
@@ -830,6 +855,7 @@ def regenerate_trip_itinerary(trip_id):
         }), 200
 
     except AIBusyError as error:
+        alerting.record(alerting.AI_FAILURE, "AIBusyError")
         db.session.rollback()
         logger.warning("AI busy regenerating trip %s: %s", trip_id, error)
         return jsonify({
@@ -967,6 +993,13 @@ def swap_activity(trip_id):
 
         preferred_language, preferred_currency = _get_user_preferences(user_id)
 
+        # Platform-wide AI budget (A01): charged once the request is known
+        # to be valid and owned, before the weather lookup and the AI call.
+        budget_rejection = charge_ai_global()
+        if budget_rejection is not None:
+            db.session.rollback()
+            return budget_rejection
+
         # Best-effort: reuse the Task 1 forecast helper for this day's
         # weather. An unavailable forecast means the model simply gets no
         # weather guidance for the swap.
@@ -1048,6 +1081,7 @@ def swap_activity(trip_id):
         }), 200
 
     except AIBusyError as error:
+        alerting.record(alerting.AI_FAILURE, "AIBusyError")
         db.session.rollback()
         logger.warning("AI busy swapping activity on trip %s: %s", trip_id, error)
         return jsonify({
@@ -1056,6 +1090,7 @@ def swap_activity(trip_id):
         }), 503
 
     except RuntimeError as error:
+        alerting.record(alerting.AI_FAILURE, "RuntimeError")
         db.session.rollback()
         logger.error("Activity swap generation failed: %s", error)
         return jsonify({
