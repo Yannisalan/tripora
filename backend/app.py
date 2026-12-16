@@ -160,11 +160,11 @@ def _configure_logging():
 _configure_logging()
 
 
-def _jwt_sub():
-    """Return the authenticated user id (from a valid JWT) or None.
+def _access_token_payload():
+    """Return the claims of a validly signed, unexpired access token, or None.
 
-    Expired/invalid tokens never raise here -- they are simply treated as
-    unauthenticated, matching the rate limiter's behaviour.
+    Signature and expiry are checked; revocation is NOT (see
+    ``_access_token_revoked``). Invalid tokens never raise here.
     """
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
@@ -176,12 +176,103 @@ def _jwt_sub():
                 # and Row-Level Security; any other token type is ignored.
                 if payload.get("type") != "access":
                     return None
-                identity = payload.get("sub")
-                if identity is not None:
-                    return str(identity)
+                return payload
             except Exception:
                 pass
     return None
+
+
+def _jwt_sub():
+    """Return the authenticated user id (from a valid JWT) or None.
+
+    Expired/invalid tokens never raise here -- they are simply treated as
+    unauthenticated, matching the rate limiter's behaviour.
+    """
+    payload = _access_token_payload()
+    if payload is not None:
+        identity = payload.get("sub")
+        if identity is not None:
+            return str(identity)
+    return None
+
+
+def _access_token_revoked(jwt_payload):
+    """True when an access token must no longer be honoured.
+
+    Used by the Flask-JWT-Extended blocklist loader (see create_app) and by
+    request logging. Rejects a ``sub`` that is not a positive integer, a
+    deleted account, and a token minted before the account's last
+    ``token_version`` bump (password change / reset).
+    """
+
+    identity = jwt_payload.get("sub")
+
+    try:
+        user_id = int(identity)
+    except (TypeError, ValueError):
+        return True
+
+    if user_id <= 0:
+        return True
+
+    try:
+        user = db.session.get(User, user_id)
+    except Exception:
+        logger.exception(
+            "Failed to read the user for access-token revocation"
+        )
+        # Fail closed: a token that cannot be verified is not honoured.
+        return True
+
+    if user is None:
+        # The account was deleted; the token must not work any more.
+        return True
+
+    version = jwt_payload.get("ver")
+
+    if version is None:
+        # Token minted before the token-version rollout. It is honoured
+        # until it expires (at most the access-token lifetime).
+        return False
+
+    try:
+        return int(version) != int(user.token_version)
+    except (TypeError, ValueError):
+        return True
+
+
+# ============================================================
+# REQUEST LOGGING POLICY (A02)
+# ============================================================
+#
+# ``record_api_request`` writes one ``activity_logs`` row per request. Before
+# A02 it logged almost everything, including anonymous, unmatched (404) and
+# rate-limited (429) requests, so anyone could create unlimited rows. Only
+# requests from a signed-in user, on a real route, that were not refused for
+# authentication or rate limiting are logged now.
+
+# Column length of ``activity_logs.path``.
+ACTIVITY_LOG_PATH_MAX = 255
+
+# Never logged, for any caller: authentication failures and rate limiting.
+UNLOGGED_STATUS_CODES = frozenset({401, 422, 429})
+
+# Never logged by the request hook: the page-view beacon writes its own row,
+# health probes are noise.
+UNLOGGED_ENDPOINTS = frozenset({"admin.track_page_view", "home", "health"})
+
+
+def _request_log_user_id():
+    """The signed-in user to attribute a logged request to, or None.
+
+    Requires a validly signed, unexpired access token that is NOT revoked and
+    whose account still exists, so a stale token can neither be logged under
+    an old identity nor hit the ``users`` foreign key.
+    """
+    payload = _access_token_payload()
+    if payload is None or _access_token_revoked(payload):
+        return None
+    return int(payload["sub"])
 
 
 def _rate_limit_key():
@@ -505,41 +596,7 @@ def create_app():
 
     @jwt.token_in_blocklist_loader
     def is_access_token_revoked(jwt_header, jwt_payload):
-
-        identity = jwt_payload.get("sub")
-
-        try:
-            user_id = int(identity)
-        except (TypeError, ValueError):
-            return True
-
-        if user_id <= 0:
-            return True
-
-        try:
-            user = db.session.get(User, user_id)
-        except Exception:
-            logger.exception(
-                "Failed to read the user for access-token revocation"
-            )
-            # Fail closed: a token that cannot be verified is not honoured.
-            return True
-
-        if user is None:
-            # The account was deleted; the token must not work any more.
-            return True
-
-        version = jwt_payload.get("ver")
-
-        if version is None:
-            # Token minted before the token-version rollout. It is honoured
-            # until it expires (at most the access-token lifetime).
-            return False
-
-        try:
-            return int(version) != int(user.token_version)
-        except (TypeError, ValueError):
-            return True
+        return _access_token_revoked(jwt_payload)
 
     # ========================================================
     # DATABASE MIGRATIONS
@@ -698,10 +755,13 @@ def create_app():
     # REQUEST LOGGING (ANALYTICS)
     # ========================================================
     #
-    # When enabled, record each handled request into the activity log as an
-    # ``api_request`` event so the admin dashboard can show raw traffic. The
-    # page-view beacon writes its own row (and would otherwise double-count),
-    # and OPTIONS / health probes are noise, so both are skipped here.
+    # When enabled, record requests from signed-in users into the activity
+    # log as ``api_request`` events. A02: anonymous traffic is never written
+    # (it is unbounded, e.g. by rotating IPs), and neither are unmatched
+    # routes (never rate limited), authentication failures (401/422) or
+    # rate-limited requests (429). See the REQUEST LOGGING POLICY section at
+    # module level. The page-view beacon writes its own row; OPTIONS and
+    # health probes are noise.
     # --------------------------------------------------------
 
     @app.after_request
@@ -710,20 +770,27 @@ def create_app():
             return response
 
         endpoint = request.endpoint
-        if endpoint == "admin.track_page_view":
+        if endpoint is None or endpoint in UNLOGGED_ENDPOINTS:
             return response
         if request.method == "OPTIONS":
             return response
-        if endpoint in ("home", "health"):
+        if response.status_code in UNLOGGED_STATUS_CODES:
             return response
 
         try:
+            # Anonymous, revoked or deleted-account tokens: nothing is
+            # written. Inside the try so a failure here can never turn the
+            # route's response into an error.
+            user_id = _request_log_user_id()
+            if user_id is None:
+                return response
+
             row = ActivityLog(
                 event_type="api_request",
-                path=request.path,
+                path=request.path[:ACTIVITY_LOG_PATH_MAX],
                 method=request.method,
                 status_code=response.status_code,
-                user_id=_jwt_sub(),
+                user_id=user_id,
                 ip_address=client_ip(),
             )
             db.session.add(row)
