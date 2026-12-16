@@ -7,8 +7,10 @@ Server-side guarantees the Flutter "Send a new code" button relies on:
 * 60 s cooldown answered as 429 ``resend_cooldown`` with ``retryAfter`` and
   ``Retry-After`` that agree;
 * per-user request limit (5 / hour) answered as 429 with ``Retry-After``;
-* each resend replaces the previous code: the old code stops working, the
-  newest code verifies; attempts and expiry restart with the new code;
+* each DELIVERED resend replaces the previous code: the old code stops
+  working, the newest code verifies; attempts and expiry restart with it
+  (a failed delivery keeps the previous code; see
+  test_resend_delivery_safety.py);
 * an already verified account gets ``alreadyVerified`` and no e-mail.
 """
 
@@ -153,7 +155,7 @@ def test_requires_a_session(client):
     assert client.post(RESEND, json={"email": EMAIL}).status_code == 401
 
 
-def test_delivery_failure_is_503_and_code_still_replaced(client, monkeypatch):
+def test_delivery_failure_is_503_and_previous_code_still_works(client, monkeypatch):
     headers = _signup(client)
     first = last_verification_code(EMAIL)
     _expire_cooldown()
@@ -161,5 +163,5 @@ def test_delivery_failure_is_503_and_code_still_replaced(client, monkeypatch):
     resp = client.post(RESEND, headers=headers)
     assert resp.status_code == 503
     assert resp.get_json()["success"] is False
-    # The previous code no longer works (it was rotated before sending).
-    assert client.post(VERIFY, json={"code": first}, headers=headers).status_code == 400
+    # The replacement was never delivered, so the previous code was kept.
+    assert client.post(VERIFY, json={"code": first}, headers=headers).status_code == 200
