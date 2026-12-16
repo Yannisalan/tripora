@@ -90,13 +90,47 @@ class Config:
         None if DB_HOST in _LOCAL_DB_HOSTS else "require"
     )
 
+    # ------------------------------------------------------------
+    # Fail fast when the database is unreachable.
+    #
+    # Without a connect timeout libpq waits its own long default; an outage
+    # then held every worker ~45 s per request and the whole instance
+    # (health check included) stopped answering. With it, requests fail in
+    # seconds with a clean JSON error. 10 s still covers a Neon compute
+    # cold start. The pool wait stays at SQLAlchemy's 30 s: with gunicorn
+    # sync workers the pool never runs dry, and a shorter wait only turned
+    # queueing under a burst into errors (measured, see security/load).
+    # ------------------------------------------------------------
+
+    @staticmethod
+    def _env_seconds(name, default, low, high):
+        try:
+            value = int(os.getenv(name, str(default)) or default)
+        except ValueError:
+            return default
+        return max(low, min(high, value))
+
+    DB_CONNECT_TIMEOUT = _env_seconds.__func__("DB_CONNECT_TIMEOUT", 10, 2, 60)
+    DB_POOL_TIMEOUT = _env_seconds.__func__("DB_POOL_TIMEOUT", 30, 1, 120)
+
     SQLALCHEMY_ENGINE_OPTIONS = {
         "pool_pre_ping": True,
         "pool_recycle": 300,
+        "pool_timeout": DB_POOL_TIMEOUT,
+        "connect_args": {
+            "connect_timeout": DB_CONNECT_TIMEOUT,
+            # A connection whose peer vanished (no RST) is declared dead
+            # after ~DB_CONNECT_TIMEOUT instead of the OS default (minutes).
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 3,
+            "tcp_user_timeout": DB_CONNECT_TIMEOUT * 1000,
+        },
     }
 
     if DB_SSLMODE:
-        SQLALCHEMY_ENGINE_OPTIONS["connect_args"] = {"sslmode": DB_SSLMODE}
+        SQLALCHEMY_ENGINE_OPTIONS["connect_args"]["sslmode"] = DB_SSLMODE
 
     # ============================================================
     # REVERSE PROXY
@@ -335,6 +369,29 @@ class Config:
     RATE_LIMIT_AUTH_LIMIT = os.getenv("RATE_LIMIT_AUTH_LIMIT", "10")
     RATE_LIMIT_AUTH_WINDOW = os.getenv("RATE_LIMIT_AUTH_WINDOW", "600")
 
+    # Password login, per client IP. Looser than the general auth bucket:
+    # many people can share one address (office, campus, mobile carrier NAT)
+    # and the per-ACCOUNT throttle below is what bounds password guessing.
+    RATE_LIMIT_LOGIN_LIMIT = os.getenv("RATE_LIMIT_LOGIN_LIMIT", "20")
+    RATE_LIMIT_LOGIN_WINDOW = os.getenv("RATE_LIMIT_LOGIN_WINDOW", "600")
+
+    # Session upkeep (refresh / logout), per client IP. Every signed-in app
+    # refreshes about every 15 minutes, so a shared address carries many
+    # users; refresh tokens are 512-bit and single-use, so this bucket only
+    # limits load, not guessing.
+    RATE_LIMIT_SESSION_LIMIT = os.getenv("RATE_LIMIT_SESSION_LIMIT", "60")
+    RATE_LIMIT_SESSION_WINDOW = os.getenv("RATE_LIMIT_SESSION_WINDOW", "600")
+
+    # Account e-mails per recipient INBOX (verification, reset, existing-
+    # account notice), across every IP. Keyed by an HMAC of the canonical
+    # address (routes/auth.py canonical_recipient).
+    RATE_LIMIT_EMAIL_RECIPIENT_LIMIT = os.getenv(
+        "RATE_LIMIT_EMAIL_RECIPIENT_LIMIT", "5")
+    RATE_LIMIT_EMAIL_RECIPIENT_WINDOW = os.getenv(
+        "RATE_LIMIT_EMAIL_RECIPIENT_WINDOW", "3600")
+    RATE_LIMIT_EMAIL_RECIPIENT_DAILY_LIMIT = os.getenv(
+        "RATE_LIMIT_EMAIL_RECIPIENT_DAILY_LIMIT", "10")
+
     # Per-ACCOUNT login throttle (keyed on the e-mail, not the IP). This is a
     # second, independent bucket layered on top of the per-IP auth limit above:
     # it counts FAILED login attempts for one account across every source IP,
@@ -456,6 +513,13 @@ class Config:
         G_W = cls.RATE_LIMIT_GENERATE_WINDOW
         A = cls.RATE_LIMIT_AUTH_LIMIT
         A_W = cls.RATE_LIMIT_AUTH_WINDOW
+        LG = cls.RATE_LIMIT_LOGIN_LIMIT
+        LG_W = cls.RATE_LIMIT_LOGIN_WINDOW
+        SE = cls.RATE_LIMIT_SESSION_LIMIT
+        SE_W = cls.RATE_LIMIT_SESSION_WINDOW
+        ER = cls.RATE_LIMIT_EMAIL_RECIPIENT_LIMIT
+        ER_W = cls.RATE_LIMIT_EMAIL_RECIPIENT_WINDOW
+        ERD = cls.RATE_LIMIT_EMAIL_RECIPIENT_DAILY_LIMIT
         RESET = cls.RATE_LIMIT_RESET_LIMIT
         RESET_W = cls.RATE_LIMIT_RESET_WINDOW
         W = cls.RATE_LIMIT_WRITE_LIMIT
@@ -483,7 +547,7 @@ class Config:
             "trips.delete_trip": cls._bucket(W, W_W, 30, 600),
             "trips.swap_activity": cls._bucket(SW, SW_W, 20, 600),
             # ---- authentication endpoints ----
-            "auth.login": cls._bucket(A, A_W, 10, 600),
+            "auth.login": cls._bucket(LG, LG_W, 20, 600),
             # Per-account (e-mail-keyed) login throttle. Not a Flask endpoint,
             # so the before_request hook never resolves to it; it is applied
             # explicitly inside the login route, counting failures only.
@@ -491,8 +555,12 @@ class Config:
             "auth.register": cls._bucket(A, A_W, 10, 600),
             "auth.social_login": cls._bucket(A, A_W, 10, 600),
             "auth.google_login": cls._bucket(A, A_W, 10, 600),
-            "auth.refresh": cls._bucket(A, A_W, 10, 600),
-            "auth.logout": cls._bucket(A, A_W, 10, 600),
+            "auth.refresh": cls._bucket(SE, SE_W, 60, 600),
+            "auth.logout": cls._bucket(SE, SE_W, 60, 600),
+            # Per-inbox account e-mail budget (not a Flask endpoint; applied
+            # in routes/auth.py before any account e-mail is sent).
+            "email.recipient": cls._bucket(ER, ER_W, 5, 3600),
+            "email.recipient_daily": cls._bucket(ERD, 86400, 10, 86400),
             "auth.update_current_user": cls._bucket(W, W_W, 30, 600),
             "auth.delete_current_user": cls._bucket(A, A_W, 5, 600),
             # ---- email verification (per signed-in user) ----

@@ -19,6 +19,7 @@ from routes.weather import (
     get_forecast_for_generation,
     invalidate_trip_weather,
 )
+from services import alerting
 from services.ai_budget import charge_ai_global
 from services.client_errors import (
     INVALID_SESSION_MESSAGE,
@@ -425,6 +426,7 @@ def generate_trip():
         logger.info("AI itinerary generated successfully for user: %s", user_id)
 
     except AIBusyError as error:
+        alerting.record(alerting.AI_FAILURE, "AIBusyError")
 
         logger.warning("AI busy for user %s: %s", user_id, error)
 
@@ -778,6 +780,7 @@ def update_trip(trip_id):
         }), 200
 
     except AIBusyError as error:
+        alerting.record(alerting.AI_FAILURE, "AIBusyError")
         db.session.rollback()
         logger.warning("AI busy updating trip %s: %s", trip_id, error)
         return jsonify({
@@ -852,6 +855,7 @@ def regenerate_trip_itinerary(trip_id):
         }), 200
 
     except AIBusyError as error:
+        alerting.record(alerting.AI_FAILURE, "AIBusyError")
         db.session.rollback()
         logger.warning("AI busy regenerating trip %s: %s", trip_id, error)
         return jsonify({
@@ -1077,6 +1081,7 @@ def swap_activity(trip_id):
         }), 200
 
     except AIBusyError as error:
+        alerting.record(alerting.AI_FAILURE, "AIBusyError")
         db.session.rollback()
         logger.warning("AI busy swapping activity on trip %s: %s", trip_id, error)
         return jsonify({
@@ -1085,6 +1090,7 @@ def swap_activity(trip_id):
         }), 503
 
     except RuntimeError as error:
+        alerting.record(alerting.AI_FAILURE, "RuntimeError")
         db.session.rollback()
         logger.error("Activity swap generation failed: %s", error)
         return jsonify({

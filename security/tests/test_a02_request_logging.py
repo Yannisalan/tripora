@@ -64,6 +64,10 @@ def probe_routes(app):
         lambda: abort(422), methods=["GET"],
     )
     app.add_url_rule(
+        "/api/__a02/unavailable", "a02_unavailable",
+        lambda: abort(503), methods=["GET"],
+    )
+    app.add_url_rule(
         "/api/__a02/echo/<path:rest>", "a02_echo",
         lambda rest: ({"success": True}, 200), methods=["GET"],
     )
@@ -259,6 +263,20 @@ def test_authenticated_422_writes_zero_rows(client, probe_routes, logging_on):
     assert client.get(
         "/api/__a02/unprocessable", headers=auth_headers(token)
     ).status_code == 422
+
+    assert _api_rows() == before
+
+
+def test_authenticated_503_writes_zero_rows(client, probe_routes, logging_on):
+    """503 = unavailable (e.g. database outage): logging it would hit the
+    failing database a second time."""
+    token = create_logged_in_user(client, name="Busy")
+    logging_on()
+    before = _api_rows()
+
+    assert client.get(
+        "/api/__a02/unavailable", headers=auth_headers(token)
+    ).status_code == 503
 
     assert _api_rows() == before
 

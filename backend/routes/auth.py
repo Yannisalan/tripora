@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from flask import Blueprint, jsonify, request
 
 from sqlalchemy import func, update
+from sqlalchemy.exc import IntegrityError
 
 from werkzeug.security import (
     check_password_hash,
@@ -48,7 +49,7 @@ from models.admin_security import (
     AdminSession,
 )
 from models.expense import Expense
-from services import bot_protection, turnstile
+from services import alerting, bot_protection, turnstile
 from services.client_errors import INVALID_SESSION_MESSAGE
 from services.rate_limiter import (
     limiter,
@@ -203,15 +204,23 @@ def _hash_reset_token(raw_token):
     ).hexdigest()
 
 
-def _issue_verification_code(user, now=None):
+def _new_verification_code():
+    """Return ``(code, code_hash)``. Hashing is slow on purpose, so callers
+    that hold a database transaction should compute this BEFORE opening it."""
+    code = _new_numeric_code()
+    return code, generate_password_hash(code)
+
+
+def _issue_verification_code(user, now=None, prepared=None):
     """Install a fresh verification code on ``user`` and return it.
 
     Only the hash is stored. Any previous code stops working.
-    The caller commits and sends.
+    The caller commits and sends. ``prepared`` is an optional
+    ``(code, code_hash)`` from ``_new_verification_code()``.
     """
     now = now or datetime.utcnow()
-    code = _new_numeric_code()
-    user.email_verification_code_hash = generate_password_hash(code)
+    code, code_hash = prepared or _new_verification_code()
+    user.email_verification_code_hash = code_hash
     user.email_verification_expires_at = now + timedelta(
         minutes=VERIFY_CODE_LIFETIME_MINUTES
     )
@@ -236,6 +245,69 @@ def _revoke_all_sessions(user_id, now=None):
         {UserRefreshToken.revoked_at: now or datetime.utcnow()},
         synchronize_session=False,
     )
+
+
+# ---- Per-recipient account e-mail budget ---------------------------------
+# Every account e-mail (verification code, password-reset code, "someone tried
+# to register with your address" notice) draws from ONE budget per inbox, kept
+# in the shared rate limiter (Redis when configured), so the public forms
+# cannot be used to flood someone's mailbox or burn the provider quota, from
+# any number of IPs. Keyed by a keyed HMAC of the canonical address: the raw
+# address is never a limiter key or logged.
+EMAIL_RECIPIENT_BUCKET = "email.recipient"
+EMAIL_RECIPIENT_DAILY_BUCKET = "email.recipient_daily"
+
+# Providers that ignore dots in the local part.
+_DOT_INSENSITIVE_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
+
+
+def canonical_recipient(email):
+    """Return the inbox an address delivers to, for budgeting only.
+
+    ``Victim+1@Gmail.com`` and ``v.i.c.t.i.m@googlemail.com`` land in the same
+    inbox as ``victim@gmail.com``; counting them separately would let one
+    inbox be flooded through aliases. The stored account address is never
+    changed by this.
+    """
+    value = str(email or "").strip().lower()
+    local, sep, domain = value.rpartition("@")
+    if not sep:
+        return value
+    local = local.split("+", 1)[0]
+    if domain in _DOT_INSENSITIVE_DOMAINS:
+        local = local.replace(".", "")
+        domain = "gmail.com"
+    return "{}@{}".format(local, domain)
+
+
+def _recipient_key(email):
+    message = ("email-recipient:v1:" + canonical_recipient(email)).encode("utf-8")
+    return hmac.new(
+        Config.login_rate_limit_hmac_key(), message, hashlib.sha256,
+    ).hexdigest()
+
+
+def _allow_account_email(email):
+    """Count one account e-mail to ``email``'s inbox.
+
+    Returns ``(allowed, retry_after_seconds)``. Never raises. An unexpected
+    limiter error suppresses the e-mail (fails closed for sending only; the
+    request itself still succeeds).
+    """
+    key = _recipient_key(email)
+    try:
+        limiter.check(EMAIL_RECIPIENT_BUCKET, key)
+        limiter.check(EMAIL_RECIPIENT_DAILY_BUCKET, key)
+    except RateLimitExceeded as exc:
+        retry = max(1, int(exc.reset_at) - int(time.time()))
+        return False, retry
+    except RateLimitUnavailable:
+        logger.warning("Recipient e-mail budget unavailable; e-mail suppressed.")
+        return False, 30
+    except Exception:  # noqa: BLE001 - never break the request
+        logger.exception("Recipient e-mail budget check failed; e-mail suppressed.")
+        return False, 30
+    return True, 0
 
 
 def email_unverified_response():
@@ -683,6 +755,10 @@ def register():
 
         now = datetime.utcnow()
         password_hash = generate_password_hash(password)
+        # Also hashed before the first query: under a signup burst the
+        # connection (and, for a re-registration, the user row lock) is then
+        # held only for the short read/write, not for a slow hash.
+        prepared_code = _new_verification_code()
 
         existing_user = User.query.filter_by(
             email=email
@@ -699,10 +775,12 @@ def register():
             ):
                 existing_user.email_verification_sent_at = now
                 db.session.commit()
-                try:
-                    send_existing_account_notice(existing_user.email)
-                except Exception:
-                    logger.error("Existing-account notice delivery failed.")
+                if _allow_account_email(existing_user.email)[0]:
+                    try:
+                        send_existing_account_notice(existing_user.email)
+                    except Exception:
+                        logger.error("Existing-account notice delivery failed.")
+                        alerting.record(alerting.EMAIL_FAILURE)
             else:
                 db.session.rollback()
             logger.info("Register attempt for an existing account.")
@@ -737,8 +815,27 @@ def register():
             )
             db.session.add(user)
 
-        code = _issue_verification_code(user, now)
-        db.session.commit()
+        code = _issue_verification_code(user, now, prepared=prepared_code)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            # Two requests for the same NEW address raced: both saw no row and
+            # both inserted; the unique e-mail index let exactly one win. The
+            # winner sends the code. This loser gets the same generic answer
+            # as every other branch (no 500, nothing revealed, no 2nd email).
+            db.session.rollback()
+            if existing_user is not None:
+                raise
+            logger.info("Register: concurrent registration for one address.")
+            return generic_response
+
+        # Per-recipient e-mail budget (shared with password reset and
+        # resend), so the register form cannot flood one inbox. A suppressed
+        # send still answers generically; the code can be re-sent later.
+        if not _allow_account_email(user.email)[0]:
+            logger.info("Register: verification email suppressed "
+                        "(recipient budget spent).")
+            return generic_response
 
         try:
             sent = bool(send_verification_code(user.email, code))
@@ -748,8 +845,10 @@ def register():
             # The account exists; the user can request a new code from the
             # verification screen once delivery works again.
             logger.error("Verification email delivery failed.")
+            alerting.record(alerting.EMAIL_FAILURE)
 
         logger.info("User registered (unverified): %s", user.id)
+        alerting.record(alerting.SIGNUP)
 
         return generic_response
 
@@ -760,6 +859,7 @@ def register():
         logger.exception(
             "Register request failed"
         )
+        alerting.record(alerting.SIGNUP_FAILURE)
 
         return jsonify({
             "success": False,
@@ -1480,6 +1580,19 @@ def forgot_password():
             "message": GENERIC_RESET_MESSAGE,
         }), 200
 
+    # Per-recipient e-mail budget: checked BEFORE the old code is
+    # invalidated, so a flood of reset requests can neither bomb the inbox
+    # nor keep killing a code the real owner is about to use. Only existing
+    # password accounts reach this point and the answer stays generic, so it
+    # reveals nothing about which addresses are registered.
+    if not _allow_account_email(user.email)[0]:
+        logger.info("Forgot-password: email suppressed (recipient budget spent).")
+        db.session.rollback()
+        return jsonify({
+            "success": True,
+            "message": GENERIC_RESET_MESSAGE,
+        }), 200
+
     code = "{:06d}".format(secrets.randbelow(1_000_000))
 
     # Capture what the remaining phases need, then end the read-only lookup
@@ -1541,6 +1654,7 @@ def forgot_password():
 
     if not sent:
         logger.warning("Password reset delivery unavailable.")
+        alerting.record(alerting.EMAIL_FAILURE)
         return jsonify({
             "success": True,
             "message": GENERIC_RESET_MESSAGE,
@@ -2627,6 +2741,22 @@ def resend_verification_email():
             resp.headers["Retry-After"] = str(int(wait) + 1)
             return resp, 429
 
+    # Same per-inbox budget as register and password reset.
+    allowed, retry_after = _allow_account_email(user.email)
+    if not allowed:
+        db.session.rollback()
+        resp = jsonify({
+            "success": False,
+            "error": "resend_limited",
+            "retryAfter": retry_after,
+            "message": (
+                "Too many emails were sent to this address. "
+                "Please try again later."
+            ),
+        })
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp, 429
+
     code = _issue_verification_code(user, now)
     db.session.commit()
 
@@ -2637,6 +2767,7 @@ def resend_verification_email():
 
     if not sent:
         logger.error("Verification email delivery failed.")
+        alerting.record(alerting.EMAIL_FAILURE)
         return jsonify({
             "success": False,
             "message": (

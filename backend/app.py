@@ -12,7 +12,7 @@ from flask_jwt_extended import (
     verify_jwt_in_request,
 )
 from sqlalchemy import text
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, ServiceUnavailable
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config.database import db
@@ -29,7 +29,7 @@ from routes.expenses import expenses_bp
 from routes.rates import rates_bp
 from routes.turnstile import turnstile_bp
 from routes.weather import weather_bp
-from services import db_context, proxy_observation, turnstile
+from services import alerting, db_context, proxy_observation, turnstile
 from services.cli import register_cli
 from services.client_errors import (
     GENERIC_SERVER_ERROR,
@@ -196,8 +196,15 @@ def _jwt_sub():
     return None
 
 
-def _access_token_revoked(jwt_payload):
+def _access_token_revoked(jwt_payload, unavailable_on_db_error=False):
     """True when an access token must no longer be honoured.
+
+    ``unavailable_on_db_error``: when the account cannot be read because the
+    database is failing, raise 503 instead of answering "revoked". The JWT
+    blocklist loader uses it so an outage is reported as an outage (the
+    request is still refused) rather than as "your session is no longer
+    valid", which clients treat as a sign-out. Request logging keeps the
+    default (quietly treat as revoked and log nothing).
 
     Used by the Flask-JWT-Extended blocklist loader (see create_app) and by
     request logging. Rejects a ``sub`` that is not a positive integer, a
@@ -221,6 +228,9 @@ def _access_token_revoked(jwt_payload):
         logger.exception(
             "Failed to read the user for access-token revocation"
         )
+        if unavailable_on_db_error:
+            # Still fail closed: the request is refused, as 503.
+            raise ServiceUnavailable()
         # Fail closed: a token that cannot be verified is not honoured.
         return True
 
@@ -254,8 +264,11 @@ def _access_token_revoked(jwt_payload):
 # Column length of ``activity_logs.path``.
 ACTIVITY_LOG_PATH_MAX = 255
 
-# Never logged, for any caller: authentication failures and rate limiting.
-UNLOGGED_STATUS_CODES = frozenset({401, 422, 429})
+# Never logged, for any caller: authentication failures, rate limiting, and
+# 503 "unavailable" (a database outage, a closed-mode limiter, a busy AI):
+# logging would touch the failing database again and double the time a
+# worker is stuck during an outage (measured: 20 s -> 41 s per request).
+UNLOGGED_STATUS_CODES = frozenset({401, 422, 429, 503})
 
 # Never logged by the request hook: the page-view beacon writes its own row,
 # health probes are noise.
@@ -596,7 +609,7 @@ def create_app():
 
     @jwt.token_in_blocklist_loader
     def is_access_token_revoked(jwt_header, jwt_payload):
-        return _access_token_revoked(jwt_payload)
+        return _access_token_revoked(jwt_payload, unavailable_on_db_error=True)
 
     # ========================================================
     # DATABASE MIGRATIONS
@@ -880,10 +893,16 @@ def create_app():
                 text("SELECT 1")
             )
 
+            # Redis is not required to serve traffic (rate limits fall back
+            # to per-process counting) but its loss weakens abuse protection,
+            # so it is reported for monitors without failing the check.
+            redis_state = limiter.storage_state()
+
             return jsonify({
                 "success": True,
-                "status": "healthy",
+                "status": "degraded" if redis_state == "unavailable" else "healthy",
                 "database": "connected",
+                "redis": redis_state,
             }), 200
 
         except Exception as error:
@@ -898,6 +917,9 @@ def create_app():
             }), 500
 
     _register_error_handlers(app)
+
+    # Early-warning alerts (no-op unless ALERT_WEBHOOK_URL is set).
+    alerting.install(app)
 
     register_cli(app)
 
