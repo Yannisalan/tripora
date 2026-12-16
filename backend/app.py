@@ -234,13 +234,9 @@ AUTH_FLOW_ENDPOINTS = frozenset({
 # Blueprints whose features require a verified email address.
 VERIFIED_EMAIL_BLUEPRINTS = frozenset({"trips", "expenses", "travel", "weather"})
 
-# Endpoints that call the AI provider (Groq); also counted against the platform-wide budget.
-AI_ENDPOINTS = frozenset({
-    "trips.generate_trip",
-    "trips.regenerate_trip_itinerary",
-    "trips.swap_activity",
-    "trips.update_trip",
-})
+# The platform-wide AI budget (AI_GLOBAL) is NOT charged here. Each AI route
+# charges it just before calling the provider (services/ai_budget.py), after
+# authentication, email verification and its own per-user bucket (A01).
 
 
 def _configure_rate_limit_storage():
@@ -607,8 +603,6 @@ def create_app():
 
         key = _rate_limit_key()
         try:
-            if endpoint in AI_ENDPOINTS and request.method != "GET":
-                limiter.check("AI_GLOBAL", "global")
             result = limiter.check(bucket, key)
         except RateLimitUnavailable:
             resp = jsonify({
