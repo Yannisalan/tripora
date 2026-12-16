@@ -29,7 +29,7 @@ from routes.expenses import expenses_bp
 from routes.rates import rates_bp
 from routes.turnstile import turnstile_bp
 from routes.weather import weather_bp
-from services import db_context, turnstile
+from services import db_context, proxy_observation, turnstile
 from services.cli import register_cli
 from services.client_errors import (
     GENERIC_SERVER_ERROR,
@@ -638,6 +638,11 @@ def create_app():
             settings["limit"],
             settings["window"],
         )
+
+    # Client-IP proxy-chain observation (Phase 1): counts header SHAPES only,
+    # never IPs, and changes nothing. Registered before the rate-limit hook so
+    # rejected requests are observed too. Off unless CLIENT_IP_OBSERVATION.
+    proxy_observation.install(app)
 
     @app.before_request
     def enforce_rate_limits():
