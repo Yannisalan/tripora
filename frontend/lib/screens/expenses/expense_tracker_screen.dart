@@ -104,6 +104,10 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
   Future<void> _loadExpenses({bool quiet = false}) async {
     if (!mounted) return;
 
+    // Totals need the exchange rates, and the load at app start may have
+    // failed. Never throws; the screen rebuilds when new rates arrive.
+    unawaited(AppPreferences.instance.ensureRates());
+
     if (!quiet) {
       setState(() {
         _isLoading = true;
@@ -243,10 +247,35 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
     });
   }
 
+  /// Whether every expense can be converted into the budget currency. When
+  /// not, no total may be shown: [AppPreferences.convert] returns the amount
+  /// unchanged without a rate, so a sum would mix currencies.
+  bool get _canTotal => _expenses.every(
+        (expense) => AppPreferences.instance.canConvert(
+          expense.currency,
+          to: _budgetCurrency,
+        ),
+      );
+
+  /// [expense]'s amount in the budget currency, the one all totals use.
+  double _inBudgetCurrency(ExpenseModel expense) {
+    return AppPreferences.instance.convert(
+      expense.amount,
+      from: expense.currency,
+      to: _budgetCurrency,
+    );
+  }
+
+  /// In the budget currency. Only meaningful when [_canTotal].
+  ///
+  /// Rounded to cents: conversion can leave a tiny excess, which would count
+  /// as over budget when exactly the budget is spent.
   double get _totalSpent {
-    return _expenses.fold(
-      0.0,
-      (sum, expense) => sum + expense.amount,
+    return _format(
+      _expenses.fold(
+        0.0,
+        (sum, expense) => sum + _inBudgetCurrency(expense),
+      ),
     );
   }
 
@@ -257,14 +286,16 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
     );
   }
 
+  /// In the budget currency. Only meaningful when [_canTotal].
   Map<String, double> _categoryTotals() {
     final totals = <String, double>{};
 
     for (final expense in _expenses) {
+      final amount = _inBudgetCurrency(expense);
       totals.update(
         expense.category,
-        (value) => value + expense.amount,
-        ifAbsent: () => expense.amount,
+        (value) => value + amount,
+        ifAbsent: () => amount,
       );
     }
 
@@ -642,7 +673,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
         children: [
           _buildSummaryCard(colors),
           const SizedBox(height: 16),
-          if (categories.isNotEmpty) ...[
+          if (_canTotal && categories.isNotEmpty) ...[
             _buildCategoryBreakdown(
               colors,
               categories,
@@ -719,7 +750,8 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       );
     }
 
-    final spent = _totalSpent;
+    final canTotal = _canTotal;
+    final spent = canTotal ? _totalSpent : 0.0;
     final ratio = budget > 0 ? spent / budget : 0.0;
     final overBudget = ratio > 1.0;
 
@@ -803,6 +835,17 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
                   color: Colors.white,
                 ),
               ),
+              if (!canTotal) ...[
+                const SizedBox(height: 12),
+                Text(
+                  context.tr('expense.ratesUnavailable'),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: _summarySecondaryText,
+                    height: 1.4,
+                  ),
+                ),
+              ] else ...[
               const SizedBox(height: 18),
               Row(
                 mainAxisAlignment:
@@ -977,6 +1020,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
                     ),
                   ),
                 ),
+              ],
               ],
             ],
           ),

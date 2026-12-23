@@ -3749,6 +3749,14 @@ class AppLocalizations {
       'it': 'Inserisci un budget positivo.',
       'pt': 'Digite um orçamento positivo.',
     },
+    'expense.ratesUnavailable': {
+      'en': 'Totals are hidden because exchange rates are unavailable right now.',
+      'es': 'Los totales están ocultos porque los tipos de cambio no están disponibles en este momento.',
+      'fr': 'Les totaux sont masqués car les taux de change sont indisponibles pour le moment.',
+      'de': 'Die Summen sind ausgeblendet, da derzeit keine Wechselkurse verfügbar sind.',
+      'it': 'I totali sono nascosti perché i tassi di cambio non sono al momento disponibili.',
+      'pt': 'Os totais estão ocultos porque as taxas de câmbio estão indisponíveis no momento.',
+    },
     'expense.remaining': {
       'en': '{amount} remaining',
       'es': '{amount} restantes',
