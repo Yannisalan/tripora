@@ -386,6 +386,18 @@ def block_real_turnstile(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def empty_reference_cache():
+    """Provider answers cached by one test must not reach the next."""
+    from services.cache import cache
+
+    # An earlier test may have built an app with a real Redis attached.
+    cache.use_redis(None)
+    cache.clear_local()
+    yield
+    cache.clear_local()
+
+
+@pytest.fixture(autouse=True)
 def reset_rate_limits():
     """Reset shared rate-limiter state before and after every test."""
 

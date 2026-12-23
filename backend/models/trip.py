@@ -6,6 +6,16 @@ from config.database import db
 class Trip(db.Model):
     __tablename__ = "trips"
 
+    # A user's trips, newest first (GET /api/trips). Also serves the
+    # user_id foreign key on account deletion.
+    __table_args__ = (
+        db.Index(
+            "ix_trips_user_id_created_at",
+            "user_id",
+            db.text("created_at DESC"),
+        ),
+    )
+
     # ============================================================
     # PRIMARY KEY
     # ============================================================

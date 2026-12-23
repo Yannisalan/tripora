@@ -24,6 +24,9 @@ class NotificationService {
 
   bool _initialized = false;
 
+  /// The initialization in progress, shared by concurrent callers.
+  Future<void>? _initializing;
+
   static const String _channelId = 'trip_reminders';
   static const String _channelName = 'Trip reminders';
   static const String _channelDescription =
@@ -33,6 +36,14 @@ class NotificationService {
     if (kIsWeb) return; // notifications not supported on web
     if (_initialized) return;
 
+    try {
+      await (_initializing ??= _init());
+    } finally {
+      _initializing = null;
+    }
+  }
+
+  Future<void> _init() async {
     tz_data.initializeTimeZones();
 
     final String localName = DateTime.now().timeZoneName;

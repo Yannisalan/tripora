@@ -60,6 +60,22 @@ class TripModel {
   // CONVERT TO JSON
   // ============================================================
 
+  /// This trip with another expense budget.
+  TripModel withBudgetAmount(double? amount) => TripModel(
+        id: id,
+        destination: destination,
+        startDate: startDate,
+        endDate: endDate,
+        travelers: travelers,
+        budget: budget,
+        budgetAmount: amount,
+        travelStyle: travelStyle,
+        interests: interests,
+        itinerary: itinerary,
+        estimatedCost: estimatedCost,
+        createdAt: createdAt,
+      );
+
   Map<String, dynamic> toJson() {
     return {
       'destination': destination,

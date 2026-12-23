@@ -17,6 +17,7 @@ import os
 
 import requests
 
+from services.cache import cache
 from services.client_errors import ClientValidationError
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,13 @@ TRAVELPAYOUTS_API_URL = "https://api.travelpayouts.com"
 # indefinitely. The route layer catches TravelpayoutsError and maps it to a
 # clean 4xx/5xx response.
 TRAVELPAYOUTS_TIMEOUT = 20
+
+# Shared cache lifetimes (services/cache.py). A city's IATA code is static
+# reference data. The price endpoint itself serves prices other travellers
+# found earlier, so a 10-minute copy loses nothing. Only successful answers
+# are stored, so a provider failure is never remembered.
+IATA_CACHE_SECONDS = 7 * 24 * 60 * 60
+PRICE_CACHE_SECONDS = 10 * 60
 
 NOT_CONFIGURED_MESSAGE = (
     "Live flight prices are not configured. Travelpayouts credentials are missing."
@@ -106,6 +114,11 @@ def resolve_city_to_iata(value):
     if _looks_like_code(up):
         return up
 
+    cache_key = cache.key("iata", text.lower())
+    cached = cache.get(cache_key)
+    if cached:
+        return cached
+
     try:
         response = requests.get(
             _autocomplete_url(text),
@@ -139,6 +152,7 @@ def resolve_city_to_iata(value):
         raise TravelpayoutsLookupError(
             "Could not find that location. Check the spelling or enter its airport code."
         )
+    cache.set(cache_key, best, IATA_CACHE_SECONDS)
     return best
 
 
@@ -155,6 +169,13 @@ def search_flight_prices(*, origin, destination, depart_date, currency="USD"):
 
     origin_code = resolve_city_to_iata(origin)
     destination_code = resolve_city_to_iata(destination)
+
+    cache_key = cache.key(
+        "flight-prices", origin_code, destination_code, depart_date, currency
+    )
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
 
     params = {
         "origin": origin_code,
@@ -212,7 +233,7 @@ def search_flight_prices(*, origin, destination, depart_date, currency="USD"):
         key=lambda r: (r["price"].get("amount") or 0.0) if isinstance(r["price"], dict) else 0.0
     )
 
-    return {
+    answer = {
         "results": results,
         "count": len(results),
         "provider": "travelpayouts",
@@ -223,6 +244,9 @@ def search_flight_prices(*, origin, destination, depart_date, currency="USD"):
             "Tripora does not book or reserve flights."
         ),
     }
+    if results:
+        cache.set(cache_key, answer, PRICE_CACHE_SECONDS)
+    return answer
 
 
 def _as_dict(value):

@@ -47,7 +47,7 @@ class GlassBackground extends StatelessWidget {
       alpha: 0.30 * intensity,
     );
 
-    return Stack(
+    final backdrop = Stack(
       fit: StackFit.expand,
       children: [
         if (isDark)
@@ -92,7 +92,15 @@ class GlassBackground extends StatelessWidget {
               child: _Blob(color: indigoSoft),
             ),
         ],
+      ],
+    );
 
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // Its own layer: the wide blurs never change while the content on
+        // top scrolls or animates, so they must not be painted again.
+        RepaintBoundary(child: backdrop),
         if (child != null) Positioned.fill(child: child!),
       ],
     );

@@ -11,7 +11,7 @@ from flask_jwt_extended import (
     get_jwt_identity,
     verify_jwt_in_request,
 )
-from sqlalchemy import text
+from sqlalchemy import insert, text
 from werkzeug.exceptions import HTTPException, ServiceUnavailable
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -35,6 +35,7 @@ from services.client_errors import (
     GENERIC_SERVER_ERROR,
     UNEXPECTED_ERROR_MESSAGE,
 )
+from services.cache import cache
 from services.client_ip import client_ip, rate_limit_ip_key
 from services.rate_limiter import (
     UNLIMITED_ENDPOINTS,
@@ -375,6 +376,7 @@ def _configure_rate_limit_storage():
         sensitive_buckets=Config.SENSITIVE_RATE_LIMIT_BUCKETS,
         retry_seconds=Config._rate_int(Config.REDIS_RETRY_SECONDS, 30),
     )
+    cache.use_redis(client)
     logger.info(
         "Rate limits use Redis (failure mode: %s).",
         limiter.failure_mode,
@@ -529,7 +531,10 @@ def create_app():
     # e.g. the Vercel frontend origin), falling back to local-dev defaults.
     # --------------------------------------------------------
 
-    CORS(app, origins=Config.cors_origins(), expose_headers=[
+    # max_age lets browsers reuse a preflight answer for 10 minutes. Without
+    # it Chrome keeps one for 5 seconds, so nearly every API call from the
+    # web app paid an extra OPTIONS round trip.
+    CORS(app, origins=Config.cors_origins(), max_age=600, expose_headers=[
         "X-RateLimit-Limit",
         "X-RateLimit-Remaining",
         "X-RateLimit-Reset",
@@ -803,15 +808,20 @@ def create_app():
             if user_id is None:
                 return response
 
-            row = ActivityLog(
-                event_type="api_request",
-                path=request.path[:ACTIVITY_LOG_PATH_MAX],
-                method=request.method,
-                status_code=response.status_code,
-                user_id=user_id,
-                ip_address=client_ip(),
+            # inline(): the id default runs inside the INSERT instead of a
+            # separate nextval() round trip on every request. Still no
+            # RETURNING, which Row-Level Security would reject (see the
+            # ActivityLog model).
+            db.session.execute(
+                insert(ActivityLog.__table__).inline().values(
+                    event_type="api_request",
+                    path=request.path[:ACTIVITY_LOG_PATH_MAX],
+                    method=request.method,
+                    status_code=response.status_code,
+                    user_id=user_id,
+                    ip_address=client_ip(),
+                )
             )
-            db.session.add(row)
             db.session.commit()
         except Exception:
             db.session.rollback()

@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../../services/auth_service.dart';
 import '../auth/auth_guard.dart';
 import '../config/app_config.dart';
+import 'shared_client.dart';
 
 /// The one HTTP client every authenticated backend call goes through.
 ///
@@ -132,28 +133,18 @@ class ApiClient {
     Map<String, String> headers,
     Object? body,
   ) {
-    final client = _client;
+    final client = _client ?? sharedHttpClient();
     switch (method) {
       case 'GET':
-        return client == null
-            ? http.get(url, headers: headers)
-            : client.get(url, headers: headers);
+        return client.get(url, headers: headers);
       case 'POST':
-        return client == null
-            ? http.post(url, headers: headers, body: body)
-            : client.post(url, headers: headers, body: body);
+        return client.post(url, headers: headers, body: body);
       case 'PUT':
-        return client == null
-            ? http.put(url, headers: headers, body: body)
-            : client.put(url, headers: headers, body: body);
+        return client.put(url, headers: headers, body: body);
       case 'PATCH':
-        return client == null
-            ? http.patch(url, headers: headers, body: body)
-            : client.patch(url, headers: headers, body: body);
+        return client.patch(url, headers: headers, body: body);
       case 'DELETE':
-        return client == null
-            ? http.delete(url, headers: headers, body: body)
-            : client.delete(url, headers: headers, body: body);
+        return client.delete(url, headers: headers, body: body);
       default:
         throw ArgumentError('Unsupported method: $method');
     }

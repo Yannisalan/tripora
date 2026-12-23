@@ -1,8 +1,8 @@
 import 'dart:convert';
 
-import 'package:http/http.dart' as http;
 
 import '../core/config/app_config.dart';
+import '../core/network/shared_client.dart';
 
 /// Fetches the app-wide currency conversion table from the Tripora backend
 /// (``GET /api/rates/base/USD``) and caches it in-memory with a 6-hour TTL.
@@ -19,6 +19,9 @@ class RatesService {
 
   static const Duration ttl = Duration(hours: 6);
 
+  /// The request in flight, shared by callers that ask while it runs.
+  static Future<Map<String, double>>? _inFlight;
+
   /// Returns the cached USD rate table, or fetches it if the cache is
   /// missing or older than [ttl]. Throws when the backend cannot be reached
   /// (callers decide how to degrade — e.g. keep showing source currency).
@@ -34,7 +37,21 @@ class RatesService {
       return _cache!;
     }
 
-    final response = await http.get(
+    final pending = _inFlight;
+    // A forced refresh never settles for a request that started earlier.
+    if (pending != null && !force) return pending;
+
+    final request = _fetch(now);
+    _inFlight = request;
+    try {
+      return await request;
+    } finally {
+      if (identical(_inFlight, request)) _inFlight = null;
+    }
+  }
+
+  static Future<Map<String, double>> _fetch(DateTime now) async {
+    final response = await sharedHttpClient().get(
       Uri.parse('$baseUrl/api/rates/base/USD'),
       headers: const {
         'Accept': 'application/json',

@@ -248,7 +248,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                         borderRadius:
                             BorderRadius.circular(22),
                         child: Image.asset(
-                          'assets/images/logo_new.png',
+                          'assets/images/logo_app.png',
                           fit: BoxFit.cover,
                           errorBuilder:
                               (context, error, stackTrace) {

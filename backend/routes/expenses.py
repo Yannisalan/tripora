@@ -8,6 +8,8 @@ from flask_jwt_extended import (
     jwt_required,
 )
 
+from sqlalchemy.orm import load_only
+
 from config.database import db
 from models.expense import (
     EXPENSE_CATEGORIES,
@@ -41,11 +43,28 @@ def _get_authenticated_user_id():
 
 
 def _get_owned_trip_or_404(trip_id, user_id):
-    """Return the trip owned by ``user_id`` or None (already resolved to 404)."""
-    return Trip.query.filter_by(
+    """Return the trip owned by ``user_id`` or None (already resolved to 404).
+
+    Loads only what expenses need; the itinerary JSON is most of a trip row.
+    """
+    return Trip.query.options(
+        load_only(Trip.id, Trip.destination, Trip.budget_amount)
+    ).filter_by(
         id=trip_id,
         user_id=user_id,
     ).first()
+
+
+def _commit_expense(expense):
+    """Commit and return the expense's JSON form.
+
+    Serialized before the commit, which expires the object: reading it
+    afterwards would SELECT the row again.
+    """
+    db.session.flush()
+    data = expense.to_dict()
+    db.session.commit()
+    return data
 
 
 def _parse_expense_payload(data, partial=False):
@@ -238,17 +257,17 @@ def create_expense(trip_id):
         )
 
         db.session.add(expense)
-        db.session.commit()
+        expense_data = _commit_expense(expense)
 
         logger.info(
             "Expense created: %s (trip: %s, user: %s)",
-            expense.id, trip_id, user_id,
+            expense_data["id"], trip_id, user_id,
         )
 
         return jsonify({
             "success": True,
             "message": "Expense added successfully.",
-            "expense": expense.to_dict(),
+            "expense": expense_data,
         }), 201
 
     except Exception:
@@ -346,7 +365,7 @@ def update_expense(expense_id):
             if value is not None:
                 setattr(expense, field, value)
 
-        db.session.commit()
+        expense_data = _commit_expense(expense)
 
         logger.info(
             "Expense updated: %s (user: %s)",
@@ -356,7 +375,7 @@ def update_expense(expense_id):
         return jsonify({
             "success": True,
             "message": "Expense updated successfully.",
-            "expense": expense.to_dict(),
+            "expense": expense_data,
         }), 200
 
     except Exception:

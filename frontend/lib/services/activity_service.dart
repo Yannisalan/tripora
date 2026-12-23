@@ -1,9 +1,9 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show debugPrint;
-import 'package:http/http.dart' as http;
 
 import '../core/config/app_config.dart';
+import '../core/network/shared_client.dart';
 
 /// Lightweight, fire-and-forget page-view/activity tracking beacon.
 ///
@@ -29,7 +29,7 @@ class ActivityService {
     _lastReportedAt[path] = now;
 
     try {
-      await http.post(
+      await sharedHttpClient().post(
         Uri.parse('$baseUrl/api/admin/page-view'),
         headers: {
           'Content-Type': 'application/json',

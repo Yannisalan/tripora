@@ -78,7 +78,31 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
   /// replace the whole trip, so running two could let the older response
   /// overwrite the newer one. Scoped to this screen only.
   bool get _isMutating =>
-      _isSaving || _isRegenerating || _swappingKey != null;
+      _isSaving ||
+      _isRegenerating ||
+      _swappingKey != null ||
+      _isSavingBudget;
+
+  /// A budget set in the expense tracker is still being saved. Every trip
+  /// save sends the whole trip, so none may start meanwhile.
+  bool _isSavingBudget = false;
+
+  Future<void> _trackBudgetSave(Future<double?> save) async {
+    setState(() => _isSavingBudget = true);
+    final saved = await save;
+    if (!mounted) return;
+
+    setState(() {
+      _isSavingBudget = false;
+      // Otherwise the next edit would send the old budget back.
+      if (saved != null) {
+        _applyMutationResult(_trip.withBudgetAmount(saved));
+      }
+    });
+
+    // Unknown whether it was saved: read what the backend has.
+    if (saved == null) await _loadTripDetails();
+  }
 
   /// What part of the current itinerary cannot be displayed (structure
   /// only; never inferred from the dates).
@@ -939,6 +963,9 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
                 budget: budget,
                 travelStyle: travelStyle,
                 interests: selectedInterests.toList(),
+                // The backend stores exactly what it receives, so leaving
+                // this out erased the expense tracker's budget on each edit.
+                budgetAmount: _trip.budgetAmount,
                 itinerary: _trip.itinerary,
                 estimatedCost: _trip.estimatedCost,
                 createdAt: _trip.createdAt,
@@ -2414,7 +2441,7 @@ style: TextStyle(
         Icons.account_balance_wallet_outlined,
         context.tr('details.expenses'),
         context.tr('details.trackSpending'),
-        TripService.isOffline
+        TripService.isOffline || _isSaving || _isSavingBudget
             ? null
             : _openExpenseTracker,
       ),
@@ -2534,7 +2561,9 @@ style: TextStyle(
   }
 
   void _openExpenseTracker() {
-    if (TripService.isOffline) {
+    // Not while the trip is being saved: the tracker would send the old trip
+    // back with a new budget.
+    if (TripService.isOffline || _isSaving || _isSavingBudget) {
       return;
     }
 
@@ -2551,6 +2580,7 @@ style: TextStyle(
       MaterialPageRoute<void>(
         builder: (_) => ExpenseTrackerScreen(
           trip: _trip,
+          onBudgetSave: _trackBudgetSave,
         ),
       ),
     );

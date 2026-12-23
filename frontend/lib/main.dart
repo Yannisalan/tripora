@@ -47,8 +47,6 @@ Future<void> main() async {
         : AppTheme.lightSystemUiOverlayStyle,
   );
 
-  await NotificationService.instance.init();
-
   // Guest-first: the app always opens on Home. The stored session is only
   // read so the UI can decide what to show — never to force a login wall.
   var isLoggedIn = false;
@@ -82,6 +80,17 @@ Future<void> main() async {
   }
 
   runApp(TriporaApp(initialRoute: initialRoute));
+
+  // After the first frame: loading the time-zone database and registering
+  // the plugin are not needed to show the app, and every NotificationService
+  // method initializes on demand anyway.
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(
+      NotificationService.instance.init().catchError((Object error) {
+        debugPrint('NOTIFICATION INIT ERROR: $error');
+      }),
+    );
+  });
 }
 
 class TriporaApp extends StatefulWidget {

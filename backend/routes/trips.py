@@ -8,6 +8,7 @@ from flask_jwt_extended import (
     get_jwt_identity,
     jwt_required,
 )
+from sqlalchemy.orm import load_only
 from sqlalchemy.orm.attributes import flag_modified
 
 from config.database import db
@@ -298,6 +299,19 @@ def trip_to_dict(trip):
     }
 
 
+def _commit_trip(trip):
+    """Commit the session and return the trip's JSON form.
+
+    Serialized after the flush (id and defaults are set) but before the
+    commit: committing expires the object, so reading it afterwards would
+    fetch the whole row, itinerary included, a second time.
+    """
+    db.session.flush()
+    data = trip_to_dict(trip)
+    db.session.commit()
+    return data
+
+
 # ============================================================
 # GENERATE AND SAVE TRIP
 # POST /api/trips/generate
@@ -415,6 +429,10 @@ def generate_trip():
     if budget_rejection is not None:
         return budget_rejection
 
+    # Nothing is pending yet. End the read transaction so its database
+    # connection is not held idle for the whole AI call (up to 50 s).
+    db.session.rollback()
+
     try:
 
         generated_itinerary = _build_itinerary(
@@ -491,9 +509,11 @@ def generate_trip():
 
         db.session.add(trip)
 
-        db.session.commit()
+        trip_data = _commit_trip(trip)
 
-        logger.info("Trip saved successfully: %s (user: %s)", trip.id, trip.user_id)
+        logger.info(
+            "Trip saved successfully: %s (user: %s)", trip_data["id"], user_id
+        )
 
     except Exception as error:
 
@@ -514,7 +534,7 @@ def generate_trip():
     return jsonify({
         "success": True,
         "message": "Trip generated and saved successfully.",
-        "trip": trip_to_dict(trip),
+        "trip": trip_data,
     }), 200
 
 
@@ -631,7 +651,7 @@ def delete_trip(trip_id):
 
     try:
 
-        trip = Trip.query.filter_by(
+        trip = Trip.query.options(load_only(Trip.id)).filter_by(
             id=trip_id,
             user_id=user_id,
         ).first()
@@ -650,6 +670,10 @@ def delete_trip(trip_id):
         # ----------------------------------------------------
         # DELETE
         # ----------------------------------------------------
+
+        # The stored forecast has no foreign key to the trip, so remove it
+        # here (first: its access policy checks the trip still exists).
+        invalidate_trip_weather(trip_id)
 
         db.session.delete(trip)
 
@@ -771,12 +795,12 @@ def update_trip(trip_id):
                 deadline=time.monotonic() + GENERATION_BUDGET_SECONDS,
             )
 
-        db.session.commit()
+        trip_data = _commit_trip(trip)
 
         return jsonify({
             "success": True,
             "message": "Trip updated successfully.",
-            "trip": trip_to_dict(trip),
+            "trip": trip_data,
         }), 200
 
     except AIBusyError as error:
@@ -846,12 +870,12 @@ def regenerate_trip_itinerary(trip_id):
             deadline=time.monotonic() + GENERATION_BUDGET_SECONDS,
         )
 
-        db.session.commit()
+        trip_data = _commit_trip(trip)
 
         return jsonify({
             "success": True,
             "message": "Itinerary regenerated successfully.",
-            "trip": trip_to_dict(trip),
+            "trip": trip_data,
         }), 200
 
     except AIBusyError as error:
@@ -1072,12 +1096,12 @@ def swap_activity(trip_id):
         )
         flag_modified(trip, "estimated_cost")
 
-        db.session.commit()
+        trip_data = _commit_trip(trip)
 
         return jsonify({
             "success": True,
             "message": "Activity swapped successfully.",
-            "trip": trip_to_dict(trip),
+            "trip": trip_data,
         }), 200
 
     except AIBusyError as error:

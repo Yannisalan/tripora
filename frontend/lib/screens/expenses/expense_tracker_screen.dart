@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../core/preferences/app_preferences.dart';
@@ -48,9 +50,15 @@ const Color _summarySecondaryText = Color(0xE6FFFFFF);
 class ExpenseTrackerScreen extends StatefulWidget {
   final TripModel trip;
 
+  /// Called when a new budget starts saving, with a future that completes
+  /// with the saved amount, or null if saving failed. It never throws, and
+  /// can complete after this screen is gone.
+  final void Function(Future<double?> save)? onBudgetSave;
+
   const ExpenseTrackerScreen({
     super.key,
     required this.trip,
+    this.onBudgetSave,
   });
 
   @override
@@ -80,13 +88,30 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
     _loadExpenses();
   }
 
-  Future<void> _loadExpenses() async {
-    if (mounted) {
+  /// Expenses whose change the backend has not confirmed yet, by id. New
+  /// ones have a temporary negative id. They cannot be changed again until
+  /// it answers.
+  final Set<int> _pendingIds = {};
+  int _nextTemporaryId = -1;
+  bool _savingBudget = false;
+
+  /// Counts local changes, so a list requested before one is not shown
+  /// after it.
+  int _changeSeq = 0;
+
+  /// Loads the list. A [quiet] load keeps the current one on screen, also
+  /// when it fails.
+  Future<void> _loadExpenses({bool quiet = false}) async {
+    if (!mounted) return;
+
+    if (!quiet) {
       setState(() {
         _isLoading = true;
         _error = null;
       });
     }
+
+    final changeSeq = _changeSeq;
 
     try {
       final data = await _expenseService.listExpenses(
@@ -94,6 +119,16 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       );
 
       if (!mounted) return;
+
+      // Changed while loading: this answer may miss the change, so ask
+      // again, once every change still being saved has finished.
+      if (quiet && _pendingIds.isNotEmpty) {
+        _reloadWhenSettled = true;
+        return;
+      }
+      if (quiet && changeSeq != _changeSeq) {
+        return _loadExpenses(quiet: true);
+      }
 
       final rawList = data['expenses'] is List
           ? data['expenses'] as List
@@ -119,16 +154,93 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
 
       if (!mounted) return;
 
+      if (quiet) {
+        _showMessage(_expenseErrorMessage(error), isError: true);
+        return;
+      }
+
       setState(() {
         _error = _expenseErrorMessage(error);
       });
     } finally {
-      if (mounted) {
+      if (mounted && !quiet) {
         setState(() {
           _isLoading = false;
         });
       }
     }
+  }
+
+  bool _reloadWhenSettled = false;
+
+  /// Shows a change at once, saves it with [save], then keeps the backend's
+  /// version or, if it fails, undoes the change and shows why.
+  ///
+  /// [before] is the expense as it was (null when adding), [after] as it
+  /// will be (null when deleting).
+  Future<void> _applyChange({
+    required ExpenseModel? before,
+    required ExpenseModel? after,
+    required Future<ExpenseModel?> Function() save,
+  }) async {
+    final id = (before ?? after)!.id!;
+    if (!_pendingIds.add(id)) return;
+
+    _changeSeq++;
+    setState(() => _replaceExpense(id, after));
+
+    ExpenseModel? result;
+    Object? failure;
+    try {
+      result = await save();
+    } catch (error) {
+      appLog('CHANGE EXPENSE ERROR: $error');
+      failure = error;
+      result = before;
+    }
+
+    if (failure != null) {
+      _showMessage(_expenseErrorMessage(failure), isError: true);
+    }
+
+    if (!mounted) return;
+
+    _changeSeq++;
+    _pendingIds.remove(id);
+    setState(() => _replaceExpense(id, result));
+
+    if (failure != null) {
+      // The change may have been saved although its answer was lost, or the
+      // expense may be gone: show what the backend has.
+      _reloadWhenSettled = true;
+    }
+
+    if (_reloadWhenSettled && _pendingIds.isEmpty) {
+      _reloadWhenSettled = false;
+      await _loadExpenses(quiet: true);
+    }
+  }
+
+  /// Puts [expense] in place of the one with [id] (null removes it), in the
+  /// backend's order: newest date first, then newest entry.
+  void _replaceExpense(int id, ExpenseModel? expense) {
+    _expenses = [
+      for (final item in _expenses)
+        if (item.id != id && item.id != expense?.id) item,
+      ?expense,
+    ];
+    if (expense == null) return;
+
+    DateTime day(ExpenseModel e) =>
+        DateTime(e.date.year, e.date.month, e.date.day);
+    // An expense still being added has no creation time: it is the newest.
+    final unsaved = DateTime(9999);
+    _expenses.sort((a, b) {
+      final byDate = day(b).compareTo(day(a));
+      return byDate != 0
+          ? byDate
+          : (b.createdAt ?? unsaved).compareTo(a.createdAt ?? unsaved);
+    });
   }
 
   double get _totalSpent {
@@ -181,6 +293,8 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
   Future<void> _openExpenseSheet([
     ExpenseModel? existing,
   ]) async {
+    if (_pendingIds.contains(existing?.id)) return;
+
     if (_budgetAmount == null) {
       await _editBudget();
 
@@ -204,33 +318,48 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       return;
     }
 
-    try {
-      if (existing == null) {
-        await _expenseService.createExpense(
-          tripId: widget.trip.id!,
+    final tripId = widget.trip.id!;
+
+    if (existing == null) {
+      await _applyChange(
+        before: null,
+        after: ExpenseModel(
+          id: _nextTemporaryId--,
+          tripId: tripId,
+          amount: saved.amount,
+          currency: saved.currency,
+          category: saved.category,
+          description: saved.description,
+          date: saved.date,
+          paymentMethod: saved.paymentMethod,
+        ),
+        save: () => _expenseService.createExpense(
+          tripId: tripId,
           expense: saved,
-        );
-      } else {
-        await _expenseService.updateExpense(
+        ),
+      );
+    } else {
+      await _applyChange(
+        before: existing,
+        after: existing.copyWith(
+          amount: saved.amount,
+          currency: saved.currency,
+          category: saved.category,
+          description: saved.description,
+          date: saved.date,
+          paymentMethod: saved.paymentMethod,
+        ),
+        save: () => _expenseService.updateExpense(
           expenseId: existing.id!,
           expense: saved,
-        );
-      }
-
-      await _loadExpenses();
-    } catch (error) {
-      appLog('SAVE EXPENSE ERROR: $error');
-
-      if (!mounted) return;
-
-      _showMessage(
-        _expenseErrorMessage(error),
-        isError: true,
+        ),
       );
     }
   }
 
   Future<void> _deleteExpense(ExpenseModel expense) async {
+    if (_pendingIds.contains(expense.id)) return;
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -275,25 +404,19 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       return;
     }
 
-    try {
-      await _expenseService.deleteExpense(
-        expense.id!,
-      );
-
-      await _loadExpenses();
-    } catch (error) {
-      appLog('DELETE EXPENSE ERROR: $error');
-
-      if (!mounted) return;
-
-      _showMessage(
-        _expenseErrorMessage(error),
-        isError: true,
-      );
-    }
+    await _applyChange(
+      before: expense,
+      after: null,
+      save: () async {
+        await _expenseService.deleteExpense(expense.id!);
+        return null;
+      },
+    );
   }
 
   Future<void> _editBudget() async {
+    if (_savingBudget) return;
+
     final saved = await showModalBottomSheet<double>(
       context: context,
       isScrollControlled: true,
@@ -308,6 +431,17 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       return;
     }
 
+    // Shown and usable at once; saved in the background.
+    final previous = _budgetAmount;
+    setState(() {
+      _budgetAmount = saved;
+      _savingBudget = true;
+    });
+    final save = _saveBudget(saved, previous);
+    widget.onBudgetSave?.call(save);
+  }
+
+  Future<double?> _saveBudget(double saved, double? previous) async {
     try {
       final trip = widget.trip;
 
@@ -331,18 +465,24 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
         trip: updated,
       );
 
-      await _loadExpenses();
+      if (mounted) setState(() => _savingBudget = false);
+      return saved;
     } catch (error) {
       appLog('UPDATE BUDGET ERROR: $error');
 
-      if (!mounted) return;
-
       // updateTrip can rebuild the itinerary with the AI: show only the
       // central localized message, never raw exception text.
-      _showMessage(
-        context.aiErrorMessage(error),
-        isError: true,
-      );
+      _showMessage(aiErrorMessage(error), isError: true);
+
+      if (mounted) {
+        setState(() {
+          _budgetAmount = previous;
+          _savingBudget = false;
+        });
+        // The budget may have been saved although its answer was lost.
+        unawaited(_loadExpenses(quiet: true));
+      }
+      return null;
     }
   }
 
@@ -357,25 +497,36 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
         return message.substring('Exception: '.length);
       }
     }
-    return context.aiErrorMessage(error);
+    return aiErrorMessage(error);
+  }
+
+  /// Kept because a change can fail after the user left this screen, and
+  /// they saw it succeed: the message must still appear.
+  late ScaffoldMessengerState _messenger;
+  late Color _errorColor;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _messenger = ScaffoldMessenger.of(context);
+    _errorColor =
+        Theme.of(context).extension<AppStatusColors>()?.error ??
+            AppColors.error;
   }
 
   void _showMessage(
     String message, {
     bool isError = false,
   }) {
-    ScaffoldMessenger.of(context)
+    if (!_messenger.mounted) return;
+
+    _messenger
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           content: Text(message),
           behavior: SnackBarBehavior.floating,
-          backgroundColor: isError
-              ? Theme.of(context)
-                      .extension<AppStatusColors>()
-                      ?.error ??
-                  AppColors.error
-              : null,
+          backgroundColor: isError ? _errorColor : null,
         ),
       );
   }
@@ -404,7 +555,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
         actions: [
           IconButton(
             tooltip: context.tr('expense.setTripBudget'),
-            onPressed: _isLoading ? null : _editBudget,
+            onPressed: _isLoading || _savingBudget ? null : _editBudget,
             icon: const Icon(
               Icons.savings_outlined,
             ),
@@ -472,7 +623,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       );
 
     return RefreshIndicator(
-      onRefresh: _loadExpenses,
+      onRefresh: () => _loadExpenses(quiet: true),
       child: LayoutBuilder(
         builder: (context, constraints) {
           final gutter = TriporaBreakpoints.gutterFor(
@@ -498,7 +649,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             ),
             const SizedBox(height: 16),
           ],
-          _buildExpenseList(colors),
+          ..._buildExpenseList(colors),
         ],
       );
         },
@@ -896,11 +1047,13 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
     );
   }
 
-  Widget _buildExpenseList(
+  /// One entry per list item, so the page only builds the visible ones.
+  List<Widget> _buildExpenseList(
     TriporaColors colors,
   ) {
     if (_expenses.isEmpty) {
-      return Container(
+      return [
+        Container(
         padding: const EdgeInsets.all(20),
         decoration: BoxDecoration(
           color: colors.surface,
@@ -944,12 +1097,11 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             ),
           ],
         ),
-      );
+      ),
+      ];
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
+    return [
         Text(
           context.tr('expense.allExpenses'),
           style: TextStyle(
@@ -977,8 +1129,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             ),
           ),
         ),
-      ],
-    );
+    ];
   }
 
   Widget _buildExpenseTile({
@@ -989,8 +1140,17 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
     required VoidCallback onDelete,
   }) {
     final colors = context.triporaColors;
+    // Dimmed and locked until the backend confirms the change.
+    final pending = _pendingIds.contains(expense.id);
 
-    return Container(
+    return AnimatedOpacity(
+      key: ValueKey(expense.id),
+      opacity: pending ? 0.6 : 1,
+      duration: GlassMotion.resolve(
+        context,
+        const Duration(milliseconds: 150),
+      ),
+      child: Container(
       margin: const EdgeInsets.only(
         bottom: 10,
       ),
@@ -1005,7 +1165,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(14),
-          onTap: onTap,
+          onTap: pending ? null : onTap,
           child: Padding(
             padding: const EdgeInsets.symmetric(
               horizontal: 14,
@@ -1121,7 +1281,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
                   tooltip: context.tr(
                     'common.delete',
                   ),
-                  onPressed: onDelete,
+                  onPressed: pending ? null : onDelete,
                   iconSize: 18,
                   color: colors.textMuted,
                   icon: const Icon(
@@ -1134,6 +1294,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             ),
           ),
         ),
+      ),
       ),
     );
   }

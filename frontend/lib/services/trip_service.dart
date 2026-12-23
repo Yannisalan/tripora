@@ -163,9 +163,11 @@ class TripService {
   /// Kept for existing callers and tests; same value as [aiRequestTimeout].
   static const Duration generateRequestTimeout = aiRequestTimeout;
 
-  void _debugLog(String message) {
+  /// Takes a closure so release builds do not even build the text (whole
+  /// response bodies and itineraries).
+  void _debugLog(String Function() message) {
     assert(() {
-      debugPrint(message);
+      debugPrint(message());
       return true;
     }());
   }
@@ -190,7 +192,7 @@ class TripService {
       // This shouldn't happen for trips returned by update/regenerate/get,
       // since those always come back from the backend with an id, but
       // guarding here avoids silently scheduling under a bogus "null" key.
-      _debugLog('TripService: skipped scheduling, trip has no id yet');
+      _debugLog(() => 'TripService: skipped scheduling, trip has no id yet');
       return Future<void>.value();
     }
 
@@ -212,7 +214,7 @@ class TripService {
     try {
       await reminderOps.scheduleForTrip(_TripModelReminderAdapter(trip));
     } catch (e) {
-      _debugLog('TripService: failed to schedule reminders for trip: $e');
+      _debugLog(() => 'TripService: failed to schedule reminders for trip: $e');
     }
 
     // The session ended while scheduling (e.g. during the permission
@@ -222,7 +224,7 @@ class TripService {
       try {
         await reminderOps.cancelForTripId(trip.id!.toString());
       } catch (e) {
-        _debugLog('TripService: failed to cancel stale reminders: $e');
+        _debugLog(() => 'TripService: failed to cancel stale reminders: $e');
       }
     }
   }
@@ -245,7 +247,7 @@ class TripService {
     try {
       await reminderOps.cancelForTripId(tripId.toString());
     } catch (e) {
-      _debugLog('TripService: failed to cancel reminders for trip: $e');
+      _debugLog(() => 'TripService: failed to cancel reminders for trip: $e');
     }
   }
 
@@ -274,7 +276,10 @@ class TripService {
       final prefs = await SharedPreferences.getInstance();
       // Checked right before every write: a logout in between stops it.
       if (epoch != _sessionEpoch) return;
-      await prefs.setString(_tripsCacheKey, _serializeTrips(trips));
+      final serialized = _serializeTrips(trips);
+      // Most reloads bring nothing new; then nothing is written.
+      if (prefs.getString(_tripsCacheKey) == serialized) return;
+      await prefs.setString(_tripsCacheKey, serialized);
 
       // Mirror each trip into its single-trip cache slot so a fresh trip
       // details view works offline even when only the list was fetched.
@@ -288,7 +293,7 @@ class TripService {
         }
       }
     } catch (e) {
-      _debugLog('TripService: failed to save trips cache: $e');
+      _debugLog(() => 'TripService: failed to save trips cache: $e');
     }
   }
 
@@ -319,13 +324,13 @@ class TripService {
             ),
           );
         } catch (e) {
-          _debugLog('TripService: skipped invalid cached trip: $e');
+          _debugLog(() => 'TripService: skipped invalid cached trip: $e');
         }
       }
 
       return trips;
     } catch (e) {
-      _debugLog('TripService: failed to read trips cache: $e');
+      _debugLog(() => 'TripService: failed to read trips cache: $e');
       return [];
     }
   }
@@ -347,7 +352,7 @@ class TripService {
 
       return TripModel.fromJson(Map<String, dynamic>.from(decoded));
     } catch (e) {
-      _debugLog('TripService: failed to read trip cache: $e');
+      _debugLog(() => 'TripService: failed to read trip cache: $e');
       return null;
     }
   }
@@ -441,12 +446,12 @@ class TripService {
 
     final decoded = _decodeResponse(response);
 
-    _debugLog('====================================');
-    _debugLog('POST /api/trips/generate');
-    _debugLog('STATUS: ${response.statusCode}');
-    _debugLog('BODY:');
-    _debugLog(response.body);
-    _debugLog('====================================');
+    _debugLog(() => '====================================');
+    _debugLog(() => 'POST /api/trips/generate');
+    _debugLog(() => 'STATUS: ${response.statusCode}');
+    _debugLog(() => 'BODY:');
+    _debugLog(() => response.body);
+    _debugLog(() => '====================================');
 
     // ----------------------------------------------------------
     // ANY FAILURE (401 / ai_busy / 429 / 4xx / 5xx)
@@ -507,12 +512,12 @@ class TripService {
 
     final decoded = _decodeResponse(response);
 
-    _debugLog('====================================');
-    _debugLog('PATCH /api/trips/$tripId');
-    _debugLog('STATUS: ${response.statusCode}');
-    _debugLog('BODY:');
-    _debugLog(response.body);
-    _debugLog('====================================');
+    _debugLog(() => '====================================');
+    _debugLog(() => 'PATCH /api/trips/$tripId');
+    _debugLog(() => 'STATUS: ${response.statusCode}');
+    _debugLog(() => 'BODY:');
+    _debugLog(() => response.body);
+    _debugLog(() => '====================================');
 
     // 401 / 404 / ai_busy / 429 / other 4xx / 5xx: classified centrally
     // (core/network/ai_error.dart) so no backend text reaches the UI.
@@ -570,12 +575,12 @@ class TripService {
 
     final decoded = _decodeResponse(response);
 
-    _debugLog('====================================');
-    _debugLog('POST /api/trips/$tripId/regenerate');
-    _debugLog('STATUS: ${response.statusCode}');
-    _debugLog('BODY:');
-    _debugLog(response.body);
-    _debugLog('====================================');
+    _debugLog(() => '====================================');
+    _debugLog(() => 'POST /api/trips/$tripId/regenerate');
+    _debugLog(() => 'STATUS: ${response.statusCode}');
+    _debugLog(() => 'BODY:');
+    _debugLog(() => response.body);
+    _debugLog(() => '====================================');
 
     // 401 / 404 / ai_busy / 429 / other 4xx / 5xx: classified centrally
     // (core/network/ai_error.dart) so no backend text reaches the UI.
@@ -637,12 +642,12 @@ class TripService {
 
     final decoded = _decodeResponse(response);
 
-    _debugLog('====================================');
-    _debugLog('POST /api/trips/$tripId/swap-activity');
-    _debugLog('STATUS: ${response.statusCode}');
-    _debugLog('BODY:');
-    _debugLog(response.body);
-    _debugLog('====================================');
+    _debugLog(() => '====================================');
+    _debugLog(() => 'POST /api/trips/$tripId/swap-activity');
+    _debugLog(() => 'STATUS: ${response.statusCode}');
+    _debugLog(() => 'BODY:');
+    _debugLog(() => response.body);
+    _debugLog(() => '====================================');
 
     // 401 / 404 / ai_busy / 429 / other 4xx / 5xx: classified centrally
     // (core/network/ai_error.dart) so no backend text reaches the UI.
@@ -717,6 +722,14 @@ class TripService {
     return request.then(List<TripModel>.of);
   }
 
+  /// The trips saved on this device by the current session, for showing
+  /// something at once while [getTrips] runs. Empty when there are none.
+  Future<List<TripModel>> cachedTrips() async {
+    final epoch = _sessionEpoch;
+    final trips = await _readTripsCache();
+    return epoch == _sessionEpoch ? trips : [];
+  }
+
   Future<List<TripModel>> _getTripsUnshared() async {
     final epoch = _sessionEpoch;
     List<TripModel> trips;
@@ -761,12 +774,12 @@ class TripService {
       Uri.parse('$baseUrl/api/trips'),
     );
 
-    _debugLog('====================================');
-    _debugLog('GET /api/trips');
-    _debugLog('STATUS: ${response.statusCode}');
-    _debugLog('BODY:');
-    _debugLog(response.body);
-    _debugLog('====================================');
+    _debugLog(() => '====================================');
+    _debugLog(() => 'GET /api/trips');
+    _debugLog(() => 'STATUS: ${response.statusCode}');
+    _debugLog(() => 'BODY:');
+    _debugLog(() => response.body);
+    _debugLog(() => '====================================');
 
     final decoded = _decodeResponse(response);
 
@@ -825,19 +838,19 @@ class TripService {
 
       final tripMap = Map<String, dynamic>.from(trip);
 
-      _debugLog('------------------------------------');
-      _debugLog('TRIP ID: ${tripMap['id']}');
-      _debugLog('DESTINATION: ${tripMap['destination']}');
-      _debugLog(
+      _debugLog(() => '------------------------------------');
+      _debugLog(() => 'TRIP ID: ${tripMap['id']}');
+      _debugLog(() => 'DESTINATION: ${tripMap['destination']}');
+      _debugLog(() =>
         'ITINERARY TYPE: '
             '${tripMap['itinerary']?.runtimeType}',
       );
-      _debugLog(
+      _debugLog(() =>
         'ITINERARY LENGTH: '
             '${tripMap['itinerary'] is List ? (tripMap['itinerary'] as List).length : 0}',
       );
-      _debugLog('ITINERARY: ${tripMap['itinerary']}');
-      _debugLog('------------------------------------');
+      _debugLog(() => 'ITINERARY: ${tripMap['itinerary']}');
+      _debugLog(() => '------------------------------------');
 
       return TripModel.fromJson(tripMap);
     }).toList();
@@ -897,12 +910,12 @@ class TripService {
       Uri.parse('$baseUrl/api/trips/$tripId'),
     );
 
-    _debugLog('====================================');
-    _debugLog('GET /api/trips/$tripId');
-    _debugLog('STATUS: ${response.statusCode}');
-    _debugLog('BODY:');
-    _debugLog(response.body);
-    _debugLog('====================================');
+    _debugLog(() => '====================================');
+    _debugLog(() => 'GET /api/trips/$tripId');
+    _debugLog(() => 'STATUS: ${response.statusCode}');
+    _debugLog(() => 'BODY:');
+    _debugLog(() => response.body);
+    _debugLog(() => '====================================');
 
     final decoded = _decodeResponse(response);
 
@@ -964,19 +977,19 @@ class TripService {
 
     final tripMap = Map<String, dynamic>.from(trip);
 
-    _debugLog('====================================');
-    _debugLog('SINGLE TRIP');
-    _debugLog('TRIP ID: ${tripMap['id']}');
-    _debugLog('DESTINATION: ${tripMap['destination']}');
-    _debugLog(
+    _debugLog(() => '====================================');
+    _debugLog(() => 'SINGLE TRIP');
+    _debugLog(() => 'TRIP ID: ${tripMap['id']}');
+    _debugLog(() => 'DESTINATION: ${tripMap['destination']}');
+    _debugLog(() =>
       'ITINERARY TYPE: '
           '${tripMap['itinerary']?.runtimeType}',
     );
-    _debugLog(
+    _debugLog(() =>
       'ITINERARY LENGTH: '
           '${tripMap['itinerary'] is List ? (tripMap['itinerary'] as List).length : 0}',
     );
-    _debugLog('====================================');
+    _debugLog(() => '====================================');
 
     final parsed = TripModel.fromJson(tripMap);
 
@@ -1024,7 +1037,7 @@ class TripService {
         _serializeTrips(upserted),
       );
     } catch (e) {
-      _debugLog('TripService: failed to save trip cache: $e');
+      _debugLog(() => 'TripService: failed to save trip cache: $e');
     }
   }
 
@@ -1042,12 +1055,12 @@ class TripService {
 
     final decoded = _decodeResponse(response);
 
-    _debugLog('====================================');
-    _debugLog('DELETE /api/trips/$tripId');
-    _debugLog('STATUS: ${response.statusCode}');
-    _debugLog('BODY:');
-    _debugLog(response.body);
-    _debugLog('====================================');
+    _debugLog(() => '====================================');
+    _debugLog(() => 'DELETE /api/trips/$tripId');
+    _debugLog(() => 'STATUS: ${response.statusCode}');
+    _debugLog(() => 'BODY:');
+    _debugLog(() => response.body);
+    _debugLog(() => '====================================');
 
     // ----------------------------------------------------------
     // UNAUTHORIZED
@@ -1120,7 +1133,7 @@ class TripService {
         _serializeTrips(remaining),
       );
     } catch (e) {
-      _debugLog('TripService: failed to prune deleted trip from cache: $e');
+      _debugLog(() => 'TripService: failed to prune deleted trip from cache: $e');
     }
   }
 }
