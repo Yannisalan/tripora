@@ -4,6 +4,8 @@ import time
 import requests
 from flask import Blueprint, jsonify, request
 
+from services.cache import cache
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,9 +45,22 @@ STATIC_USD_RATES = {
 
 _CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 
+# After a failed fetch, wait this long before asking the provider again.
+# Without it every conversion during an outage waited for its own timeout.
+_FAILURE_RETRY_SECONDS = 60
+
+# How long browsers may reuse a rates response (public data, no user input).
+_CLIENT_CACHE_SECONDS = 60 * 60
+
+# Shared by every worker through services/cache.py.
+_SHARED_KEY = cache.key("usd-rates", ",".join(LIVE_CURRENCIES))
+
+# Last good table of this process. Kept past its TTL: it is served when a
+# refresh fails (stale-while-error).
 _cache = {
     "usd_rates": None,
     "fetched_at": None,
+    "retry_at": 0.0,
 }
 
 
@@ -101,9 +116,10 @@ def get_usd_rates(force_refresh=False):
     """Return a map {currency_code: units per 1 USD} for every supported
     currency, or raise if no rate data is available at all.
 
-    Uses an in-memory 6-hour cache. When the live provider fails we keep
-    serving the last good snapshot (stale-while-error); AED/CFA never go
-    stale because they come from the static table.
+    Refreshed every 6 hours and shared between workers through Redis when
+    available. When the live provider fails we keep serving the last good
+    snapshot (stale-while-error) and retry after a short pause; AED/CFA never
+    go stale because they come from the static table.
     """
     now = time.time()
 
@@ -118,24 +134,37 @@ def get_usd_rates(force_refresh=False):
     ):
         return dict(cached)
 
-    if force_refresh or cached is None:
-        try:
-            live = _fetch_live_usd_rates()
-        except Exception as error:
-            logger.warning(
-                "Live currency rates unavailable: %s", error
-            )
+    if not force_refresh:
+        shared = cache.get(_SHARED_KEY)
+        if shared is not None:
+            _cache["usd_rates"] = shared["rates"]
+            _cache["fetched_at"] = shared["fetched_at"]
+            return dict(shared["rates"])
+
+        if now < _cache["retry_at"]:
             if cached is not None:
-                # Serve the last good snapshot instead of failing.
                 return dict(cached)
-            raise
+            raise RuntimeError("Currency provider unavailable (retrying soon)")
 
-        _cache["usd_rates"] = live
-        _cache["fetched_at"] = now
-        return dict(live)
+    try:
+        live = _fetch_live_usd_rates()
+    except Exception as error:
+        _cache["retry_at"] = now + _FAILURE_RETRY_SECONDS
+        logger.warning(
+            "Live currency rates unavailable: %s", error
+        )
+        if cached is not None:
+            # Serve the last good snapshot instead of failing.
+            return dict(cached)
+        raise
 
-    # Cache is fresh from a previous run of this process.
-    return dict(cached)
+    _cache["usd_rates"] = live
+    _cache["fetched_at"] = now
+    _cache["retry_at"] = 0.0
+    cache.set(
+        _SHARED_KEY, {"rates": live, "fetched_at": now}, _CACHE_TTL_SECONDS
+    )
+    return dict(live)
 
 
 def build_full_usd_map():
@@ -179,7 +208,11 @@ def convert_cost_from_usd(cost, currency):
 
     try:
         converted_total = convert_from_usd(cost["estimatedTotal"], currency)
-    except (ValueError, KeyError, TypeError):
+    except (
+        ValueError, KeyError, TypeError,
+        # No rate table at all: the provider is down and nothing is cached.
+        RuntimeError, requests.RequestException,
+    ):
         logger.warning(
             "Cost conversion to %s unavailable; keeping USD", currency
         )
@@ -241,7 +274,9 @@ def get_rates(base_currency):
         "success": True,
         "base": base,
         "rates": rates,
-    }), 200
+    }), 200, {
+        "Cache-Control": "public, max-age={}".format(_CLIENT_CACHE_SECONDS),
+    }
 
 
 # ============================================================

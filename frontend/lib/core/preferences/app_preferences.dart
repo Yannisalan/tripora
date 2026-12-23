@@ -231,10 +231,14 @@ class AppPreferences extends ChangeNotifier {
   /// throws — the UI simply keeps rendering amounts in their source currency.
   Future<void> ensureRates({bool force = false}) async {
     try {
-      _usdRates = await RatesService.fetchUsdRates(force: force);
+      final rates = await RatesService.fetchUsdRates(force: force);
+      // Listeners rebuild the whole app, so only tell them about new rates.
+      if (_ratesLoaded && identical(rates, _usdRates)) return;
+      _usdRates = rates;
       _ratesLoaded = true;
     } catch (error) {
       debugPrint('RATES FETCH ERROR: $error');
+      return;
     }
 
     notifyListeners();

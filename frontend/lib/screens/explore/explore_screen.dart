@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
@@ -28,20 +30,17 @@ class _ExploreScreenState extends State<ExploreScreen> {
   String _query = '';
   String _selectedTag = _allTag;
 
-  List<String> get _tags {
-    final tags = destinations
-        .expand((destination) => destination.tags)
-        .toSet()
-        .toList()
-      ..sort();
-
-    return [_allTag, ...tags];
-  }
+  /// The catalogue is constant, so its tags are collected once.
+  static final List<String> _tags = [
+    _allTag,
+    ...destinations.expand((destination) => destination.tags).toSet().toList()
+      ..sort(),
+  ];
 
   List<DestinationModel> get _filteredDestinations {
-    return destinations.where((destination) {
-      final query = _query.toLowerCase();
+    final query = _query.toLowerCase();
 
+    return destinations.where((destination) {
       final matchesQuery =
           query.isEmpty ||
           destination.city.toLowerCase().contains(query) ||
@@ -337,6 +336,14 @@ class _ExploreScreenState extends State<ExploreScreen> {
             ? 24.0
             : 40.0;
 
+    final contentWidth =
+        math.min(width - 2 * horizontalPadding, _maxContentWidth);
+    final columns = isCompact
+        ? 1
+        : contentWidth >= 1000
+            ? 3
+            : 2;
+
     return Scaffold(
       backgroundColor: Colors.transparent,
 
@@ -368,7 +375,9 @@ class _ExploreScreenState extends State<ExploreScreen> {
         color: scheme.primary,
         backgroundColor: colors.surface,
         onRefresh: _refresh,
-        child: ListView(
+        // One lazily built row of cards per item, so only the cards near the
+        // screen exist and only their photos are downloaded.
+        child: ListView.builder(
           physics: const AlwaysScrollableScrollPhysics(),
           padding: EdgeInsets.only(
             left: horizontalPadding,
@@ -376,11 +385,15 @@ class _ExploreScreenState extends State<ExploreScreen> {
             top: 24,
             bottom: 24 + GlassNavMetrics.bottomClearance(context),
           ),
-          children: [
-            Center(
+          itemCount: 1 + (filtered.length / columns).ceil(),
+          itemBuilder: (context, index) {
+            if (index > 0) {
+              return _buildCardRow(filtered, index - 1, columns);
+            }
+            return Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(
-                  maxWidth: 1280,
+                  maxWidth: _maxContentWidth,
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -529,6 +542,8 @@ class _ExploreScreenState extends State<ExploreScreen> {
                     const SizedBox(height: 9),
 
                     SingleChildScrollView(
+                      // Keeps its position when the header scrolls away.
+                      key: const PageStorageKey('explore-tags'),
                       scrollDirection: Axis.horizontal,
                       child: Row(
                         children: _tags.map((tag) {
@@ -629,68 +644,62 @@ class _ExploreScreenState extends State<ExploreScreen> {
                     // ==================================================
 
                     if (filtered.isEmpty)
-                      _buildEmptyState(context)
-                    else
-                      LayoutBuilder(
-                        builder: (context, constraints) {
-                          final availableWidth =
-                              constraints.maxWidth;
-
-                          final columns = isCompact
-                              ? 1
-                              : availableWidth >= 1000
-                                  ? 3
-                                  : 2;
-
-                          const spacing = 16.0;
-
-                          final cardWidth = columns == 1
-                              ? availableWidth
-                              : (availableWidth -
-                                      spacing * (columns - 1)) /
-                                  columns;
-
-                          return Wrap(
-                            spacing: spacing,
-                            runSpacing: spacing,
-                            children: filtered.map(
-                              (destination) {
-                                return SizedBox(
-                                  width: cardWidth,
-                                  child: DestinationCard(
-                                    imageUrl:
-                                        destination.imageUrl,
-                                    city: destination.city,
-                                    country:
-                                        destination.country,
-                                    description:
-                                        destination.description,
-                                    footer:
-                                        destination.tripLength,
-                                    tags: destination.tags,
-                                    width: double.infinity,
-                                    onTap: () =>
-                                        _showDestinationDetails(
-                                      destination,
-                                    ),
-                                    onPlan: () =>
-                                        _planDestination(
-                                      destination,
-                                    ),
-                                  ),
-                                );
-                              },
-                            ).toList(),
-                          );
-                        },
-                      ),
+                      _buildEmptyState(context),
                   ],
                 ),
               ),
-            ),
-          ],
+            );
+          },
         ),
       ),
+    );
+  }
+
+  static const double _maxContentWidth = 1280;
+  static const double _cardSpacing = 16;
+
+  Widget _buildCardRow(
+    List<DestinationModel> items,
+    int row,
+    int columns,
+  ) {
+    final start = row * columns;
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: _maxContentWidth),
+        child: Padding(
+          padding: EdgeInsets.only(top: row == 0 ? 0 : _cardSpacing),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (var c = 0; c < columns; c++) ...[
+                if (c > 0) const SizedBox(width: _cardSpacing),
+                Expanded(
+                  child: start + c < items.length
+                      ? _buildCard(items[start + c])
+                      : const SizedBox.shrink(),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCard(DestinationModel destination) {
+    return DestinationCard(
+      key: ValueKey(destination.imageUrl),
+      imageUrl: destination.imageUrl,
+      city: destination.city,
+      country: destination.country,
+      description: destination.description,
+      footer: destination.tripLength,
+      tags: destination.tags,
+      width: double.infinity,
+      onTap: () => _showDestinationDetails(destination),
+      onPlan: () => _planDestination(destination),
     );
   }
 

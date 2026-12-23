@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../core/auth/token_store.dart';
 import '../core/config/app_config.dart';
+import '../core/network/shared_client.dart';
 import 'trip_service.dart';
 
 /// Outcome of a successful verification-code resend request.
@@ -56,7 +57,7 @@ class AuthService {
     String? turnstileToken,
     String honeypot = '',
   }) async {
-    final response = await http.post(
+    final response = await sharedHttpClient().post(
       Uri.parse('$baseUrl/api/auth/register'),
       headers: {
         'Content-Type': 'application/json',
@@ -91,7 +92,7 @@ class AuthService {
     required String email,
     required String password,
   }) async {
-    final response = await http.post(
+    final response = await sharedHttpClient().post(
       Uri.parse('$baseUrl/api/auth/login'),
       headers: {
         'Content-Type': 'application/json',
@@ -138,7 +139,7 @@ class AuthService {
     required String idToken,
     String? nonce,
   }) async {
-    final response = await http.post(
+    final response = await sharedHttpClient().post(
       Uri.parse('$baseUrl/api/auth/social'),
       headers: {
         'Content-Type': 'application/json',
@@ -183,7 +184,7 @@ class AuthService {
   Future<Map<String, dynamic>> googleLogin({
     required String idToken,
   }) async {
-    final response = await http.post(
+    final response = await sharedHttpClient().post(
       Uri.parse('$baseUrl/api/auth/google'),
       headers: {
         'Content-Type': 'application/json',
@@ -230,7 +231,7 @@ class AuthService {
     String? turnstileToken,
     String honeypot = '',
   }) async {
-    final response = await http.post(
+    final response = await sharedHttpClient().post(
       Uri.parse('$baseUrl/api/auth/forgot-password'),
       headers: {
         'Content-Type': 'application/json',
@@ -267,7 +268,7 @@ class AuthService {
     required String email,
     required String code,
   }) async {
-    final response = await http.post(
+    final response = await sharedHttpClient().post(
       Uri.parse('$baseUrl/api/auth/forgot-password/verify'),
       headers: {
         'Content-Type': 'application/json',
@@ -302,7 +303,7 @@ class AuthService {
     required String resetToken,
     required String password,
   }) async {
-    final response = await http.post(
+    final response = await sharedHttpClient().post(
       Uri.parse('$baseUrl/api/auth/reset-password'),
       headers: {
         'Content-Type': 'application/json',
@@ -576,7 +577,7 @@ class AuthService {
   Future<Map<String, dynamic>> _getCurrentUserUnshared() async {
     final headers = await getAuthHeaders();
 
-    final response = await http.get(
+    final response = await sharedHttpClient().get(
       Uri.parse('$baseUrl/api/auth/me'),
       headers: headers,
     );
@@ -630,7 +631,7 @@ class AuthService {
       body['currentPassword'] = currentPassword;
     }
 
-    final response = await http.patch(
+    final response = await sharedHttpClient().patch(
       Uri.parse('$baseUrl/api/auth/me'),
       headers: headers,
       body: jsonEncode(body),
@@ -699,7 +700,7 @@ class AuthService {
   }) async {
     final headers = await getAuthHeaders();
 
-    final response = await http.delete(
+    final response = await sharedHttpClient().delete(
       Uri.parse('$baseUrl/api/auth/account'),
       headers: headers,
       body: jsonEncode({
@@ -741,7 +742,7 @@ class AuthService {
   Future<Map<String, dynamic>> verifyEmail(String code) async {
     final headers = await getAuthHeaders();
 
-    final response = await http.post(
+    final response = await sharedHttpClient().post(
       Uri.parse('$baseUrl/api/auth/verify-email'),
       headers: headers,
       body: jsonEncode({'code': code.trim()}),

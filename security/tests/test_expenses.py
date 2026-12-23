@@ -122,7 +122,7 @@ class TestExpenseLifecycle:
         assert resp.status_code == 201
         assert resp.get_json()["expense"]["amount"] == 10.5
 
-       # The API validates expense dates against the current UTC date.
+       # The current UTC date is accepted without a UTC offset.
         from datetime import datetime, timezone
 
         utc_today = datetime.now(timezone.utc).date()
@@ -168,8 +168,12 @@ class TestExpenseValidation:
 
     def test_future_date_rejected(self, client):
         token, trip = self._trip(client)
-        from datetime import date, timedelta
-        future = (date.today() + timedelta(days=1)).isoformat()
+        from datetime import datetime, timedelta, timezone
+        # No UTC offset is sent, and tomorrow (UTC) may already be today in
+        # an earlier timezone. See test_expense_dates.py for exact limits.
+        future = (
+            datetime.now(timezone.utc).date() + timedelta(days=2)
+        ).isoformat()
         resp = _create(client, token, trip, date=future)
         assert resp.status_code == 400
 
@@ -240,6 +244,7 @@ class TestBudgetAmount:
                 "travelers": 2,
                 "budget": "moderate",
                 "budgetAmount": 1500.00,
+                "budgetCurrency": "EUR",
                 "travelStyle": "balanced",
                 "interests": ["food", "culture"],
             },

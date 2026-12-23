@@ -22,6 +22,13 @@ class ExpenseService {
     }
   }
 
+  /// The offset tells the server which day "today" is for the user, so it
+  /// can refuse future dates without refusing the user's own today.
+  String _encode(ExpenseModel expense) => jsonEncode({
+        ...expense.toJson(),
+        'utcOffsetMinutes': DateTime.now().timeZoneOffset.inMinutes,
+      });
+
   // ============================================================
   // LIST EXPENSES FOR A TRIP
   // GET /api/trips/<trip_id>/expenses
@@ -61,7 +68,7 @@ class ExpenseService {
   }) async {
     final response = await ApiClient.instance.post(
       Uri.parse('$baseUrl/api/trips/$tripId/expenses'),
-      body: jsonEncode(expense.toJson()),
+      body: _encode(expense),
     );
 
     final decoded = _decodeResponse(response);
@@ -95,7 +102,7 @@ class ExpenseService {
   }) async {
     final response = await ApiClient.instance.patch(
       Uri.parse('$baseUrl/api/expenses/$expenseId'),
-      body: jsonEncode(expense.toJson()),
+      body: _encode(expense),
     );
 
     final decoded = _decodeResponse(response);

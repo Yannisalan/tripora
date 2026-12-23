@@ -3597,13 +3597,21 @@ class AppLocalizations {
       'it': 'Importo',
       'pt': 'Valor',
     },
-    'expense.budgetCurrency': {
-      'en': 'Budget in {currency}',
-      'es': 'Presupuesto en {currency}',
-      'fr': 'Budget en {currency}',
-      'de': 'Budget in {currency}',
-      'it': 'Budget in {currency}',
-      'pt': 'Orçamento em {currency}',
+    'expense.budgetCurrencyUnknown': {
+      'en': 'We don\'t know which currency this budget is in. Choose it to see your totals.',
+      'es': 'No sabemos en qué moneda está este presupuesto. Elígela para ver los totales.',
+      'fr': 'Nous ne savons pas dans quelle devise est ce budget. Choisissez-la pour voir les totaux.',
+      'de': 'Wir wissen nicht, in welcher Währung dieses Budget angegeben ist. Wähle sie aus, um die Summen zu sehen.',
+      'it': 'Non sappiamo in quale valuta sia questo budget. Sceglila per vedere i totali.',
+      'pt': 'Não sabemos em que moeda está este orçamento. Escolha-a para ver os totais.',
+    },
+    'expense.budgetNotConverted': {
+      'en': 'The amount stays the same. It is not converted.',
+      'es': 'El importe no cambia. No se convierte.',
+      'fr': 'Le montant reste le même. Il n\'est pas converti.',
+      'de': 'Der Betrag bleibt gleich. Er wird nicht umgerechnet.',
+      'it': 'L\'importo resta invariato. Non viene convertito.',
+      'pt': 'O valor permanece igual. Não é convertido.',
     },
     'expense.byCategory': {
       'en': 'By category',
@@ -3620,6 +3628,14 @@ class AppLocalizations {
       'de': 'Kategorie',
       'it': 'Categoria',
       'pt': 'Categoria',
+    },
+    'expense.chooseCurrency': {
+      'en': 'Choose currency',
+      'es': 'Elegir moneda',
+      'fr': 'Choisir la devise',
+      'de': 'Währung wählen',
+      'it': 'Scegli la valuta',
+      'pt': 'Escolher moeda',
     },
     'expense.currency': {
       'en': 'Currency',
@@ -3709,6 +3725,14 @@ class AppLocalizations {
       'it': 'Oltre il budget di {amount}',
       'pt': 'Acima do orçamento em {amount}',
     },
+    'expense.notInTotals': {
+      'en': 'Expenses in {currencies} are not included in the totals because there is no exchange rate for them.',
+      'es': 'Los gastos en {currencies} no se incluyen en los totales porque no hay tipo de cambio para ellos.',
+      'fr': 'Les dépenses en {currencies} ne sont pas incluses dans les totaux, car il n\'existe pas de taux de change pour elles.',
+      'de': 'Ausgaben in {currencies} sind nicht in den Summen enthalten, da es dafür keinen Wechselkurs gibt.',
+      'it': 'Le spese in {currencies} non sono incluse nei totali perché non esiste un tasso di cambio per esse.',
+      'pt': 'As despesas em {currencies} não estão incluídas nos totais porque não há taxa de câmbio para elas.',
+    },
     'expense.overBudgetWarning': {
       'en': "You've exceeded your trip budget.",
       'es': 'Has superado el presupuesto de tu viaje.',
@@ -3749,6 +3773,14 @@ class AppLocalizations {
       'it': 'Inserisci un budget positivo.',
       'pt': 'Digite um orçamento positivo.',
     },
+    'expense.ratesUnavailable': {
+      'en': 'Totals are hidden because exchange rates are unavailable right now.',
+      'es': 'Los totales están ocultos porque los tipos de cambio no están disponibles en este momento.',
+      'fr': 'Les totaux sont masqués car les taux de change sont indisponibles pour le moment.',
+      'de': 'Die Summen sind ausgeblendet, da derzeit keine Wechselkurse verfügbar sind.',
+      'it': 'I totali sono nascosti perché i tassi di cambio non sono al momento disponibili.',
+      'pt': 'Os totais estão ocultos porque as taxas de câmbio estão indisponíveis no momento.',
+    },
     'expense.remaining': {
       'en': '{amount} remaining',
       'es': '{amount} restantes',
@@ -3756,6 +3788,14 @@ class AppLocalizations {
       'de': '{amount} übrig',
       'it': '{amount} rimanenti',
       'pt': '{amount} restantes',
+    },
+    'expense.removeBudget': {
+      'en': 'Remove budget',
+      'es': 'Eliminar presupuesto',
+      'fr': 'Supprimer le budget',
+      'de': 'Budget entfernen',
+      'it': 'Rimuovi budget',
+      'pt': 'Remover orçamento',
     },
     'expense.saveBudget': {
       'en': 'Save budget',

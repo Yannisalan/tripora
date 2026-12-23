@@ -73,6 +73,9 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Latest trip load started; an older load's answer is ignored.
   int _loadSeq = 0;
 
+  /// A load that reports its result on screen (skeleton, error) is running.
+  bool _visibleLoad = false;
+
   @override
   void initState() {
     super.initState();
@@ -145,14 +148,17 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Loads the trips. A [quiet] load (after a trip change elsewhere) keeps
   /// the current trips on screen and keeps them if the reload fails or
   /// only offline data is available. If a visible load is still running, a
-  /// quiet load takes over its role and stays visible.
+  /// quiet load takes over its role and stays visible. The first load shows
+  /// the trips saved on this device until the backend answers.
   Future<void> _loadTrips({bool quiet = false}) async {
     if (!mounted) return;
 
     final seq = ++_loadSeq;
-    final silent = quiet && !_isLoadingTrips;
+    final silent = quiet && !_visibleLoad;
 
     if (!silent) {
+      _visibleLoad = true;
+      if (_trips.isEmpty) _showCachedTrips(seq);
       setState(() {
         _isLoadingTrips = true;
         _tripError = null;
@@ -169,6 +175,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
       setState(() {
         _trips = trips;
+        _visibleLoad = false;
         _isLoadingTrips = false;
         _tripError = null;
       });
@@ -177,10 +184,23 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted || seq != _loadSeq || silent) return;
 
       setState(() {
+        _visibleLoad = false;
         _isLoadingTrips = false;
         _tripError = error.toString().replaceFirst('Exception: ', '').trim();
       });
     }
+  }
+
+  /// Replaces the skeleton with the saved trips while load [seq] is running.
+  Future<void> _showCachedTrips(int seq) async {
+    final cached = await _tripService.cachedTrips();
+    if (!mounted || seq != _loadSeq || !_isLoadingTrips || cached.isEmpty) {
+      return;
+    }
+    setState(() {
+      _trips = cached;
+      _isLoadingTrips = false;
+    });
   }
 
   void _openPlanner([String? destination]) {
@@ -200,14 +220,15 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openTrips() {
-    Navigator.pushNamed(context, AppRoutes.trips).then((_) => _loadTrips());
+    Navigator.pushNamed(context, AppRoutes.trips)
+        .then((_) => _loadTrips(quiet: true));
   }
 
   void _openTrip(TripModel trip) {
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => TripDetailsScreen(trip: trip)),
-    ).then((_) => _loadTrips());
+    ).then((_) => _loadTrips(quiet: true));
   }
 
   // ---------------------------------------------------------------------------

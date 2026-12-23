@@ -106,8 +106,13 @@ def revoke_sessions(email):
 def list_admins():
     """List administrators (id, email, MFA state)."""
     with db_context.scoped(auth_flow=True, admin_read=True):
-        for user in User.query.filter_by(role=ROLE_ADMIN).order_by(User.id):
-            mfa = db.session.get(AdminMfa, user.id)
+        rows = (
+            db.session.query(User, AdminMfa)
+            .outerjoin(AdminMfa, AdminMfa.user_id == User.id)
+            .filter(User.role == ROLE_ADMIN)
+            .order_by(User.id)
+        )
+        for user, mfa in rows:
             state = (
                 "enrolled" if mfa is not None and mfa.enabled_at
                 else "enrollment-open" if admin_auth.enrollment_open(mfa)

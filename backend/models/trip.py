@@ -6,6 +6,21 @@ from config.database import db
 class Trip(db.Model):
     __tablename__ = "trips"
 
+    # A user's trips, newest first (GET /api/trips). Also serves the
+    # user_id foreign key on account deletion.
+    __table_args__ = (
+        db.Index(
+            "ix_trips_user_id_created_at",
+            "user_id",
+            db.text("created_at DESC"),
+        ),
+        db.CheckConstraint(
+            "budget_currency IS NULL OR (length(budget_currency) = 3 "
+            "AND budget_currency = upper(budget_currency))",
+            name="ck_trips_budget_currency",
+        ),
+    )
+
     # ============================================================
     # PRIMARY KEY
     # ============================================================
@@ -59,11 +74,21 @@ class Trip(db.Model):
         nullable=True
     )
 
-    # Numeric budget (trip currency is the user's preferred currency at read
-    # time). Kept alongside the categorical ``budget`` label (Budget /
-    # Moderate / Luxury) which existing API clients rely on.
+    # Numeric budget, in ``budget_currency``. Kept alongside the categorical
+    # ``budget`` label (Budget / Moderate / Luxury) which existing API clients
+    # rely on.
     budget_amount = db.Column(
         db.Numeric(12, 2),
+        nullable=True
+    )
+
+    # Currency of ``budget_amount``. NULL next to an amount means unknown
+    # until the owner confirms it: the budget's original currency cannot be
+    # established, or an older app, which cannot provide the currency, changed
+    # the amount or added a budget to an existing trip that had none.
+    # Never guess it, e.g. from the preferred currency.
+    budget_currency = db.Column(
+        db.String(3),
         nullable=True
     )
 

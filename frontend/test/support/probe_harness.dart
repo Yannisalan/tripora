@@ -47,6 +47,7 @@ final sampleTripJson = <String, dynamic>{
   'travelers': 3,
   'budget': 'medium',
   'budgetAmount': 2400,
+  'budgetCurrency': 'EUR',
   'travelStyle': 'balanced',
   'interests': ['culture', 'food', 'nature', 'nightlife'],
   'estimatedCost': {
@@ -121,6 +122,7 @@ http.Client fakeBackend() {
       return json({
         'budgetAmount': 2400,
         'budgetCurrency': 'EUR',
+        'budgetCurrencyKnown': true,
         'expenses': [
           for (var i = 0; i < 6; i++)
             {

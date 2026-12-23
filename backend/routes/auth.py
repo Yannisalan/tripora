@@ -1146,11 +1146,15 @@ def login():
 
         access_token = _access_token_for(user)
 
+        # Read before _issue_refresh_token commits, which expires ``user``
+        # and would make every later attribute read SELECT the row again.
+        user_data = _user_response(user)
+
         refresh_token = _issue_refresh_token(user)
 
         logger.info(
             "Login successful for user: %s",
-            user.id,
+            user_data["id"],
         )
 
         return jsonify({
@@ -1158,7 +1162,7 @@ def login():
             "message": "Login successful.",
             "accessToken": access_token,
             "refreshToken": refresh_token,
-            "user": _user_response(user),
+            "user": user_data,
         }), 200
 
     except Exception:

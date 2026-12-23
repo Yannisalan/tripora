@@ -7,6 +7,8 @@ from flask_jwt_extended import (
     jwt_required,
 )
 
+from sqlalchemy.orm import load_only
+
 from config.database import db
 from models.trip import Trip
 from models.weather_cache import WeatherCache
@@ -166,7 +168,10 @@ def _days_in_trip(days, start_date: date, end_date: date):
 # ============================================================
 
 def _get_owned_trip(trip_id: int, user_id: int):
-    return Trip.query.filter_by(id=trip_id, user_id=user_id).first()
+    # Only what the forecast needs, not the itinerary JSON.
+    return Trip.query.options(
+        load_only(Trip.id, Trip.destination, Trip.start_date, Trip.end_date)
+    ).filter_by(id=trip_id, user_id=user_id).first()
 
 
 def get_forecast_for_generation(

@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 from sqlalchemy import func, text
+from sqlalchemy.orm import defer
 
 from config.database import db
 from config.settings import Config
@@ -186,19 +187,21 @@ def stats():
     try:
         _bypass_rls()
 
-        users_total = db.session.query(func.count(User.id)).scalar() or 0
-        users_verified = db.session.query(
-            func.count(User.id)
-        ).filter(User.email_verified.is_(True)).scalar() or 0
+        # One pass over each table instead of one query per figure.
+        # Recent signups: last 7 days.
+        since = datetime.utcnow() - timedelta(days=7)
+        users_total, users_verified, recent_signups = db.session.query(
+            func.count(User.id),
+            func.count(User.id).filter(User.email_verified.is_(True)),
+            func.count(User.id).filter(User.created_at >= since),
+        ).one()
 
         trips_total = db.session.query(func.count(Trip.id)).scalar() or 0
 
-        page_views = db.session.query(
-            func.count(ActivityLog.id)
-        ).filter(ActivityLog.event_type == "page_view").scalar() or 0
-        api_requests = db.session.query(
-            func.count(ActivityLog.id)
-        ).filter(ActivityLog.event_type == "api_request").scalar() or 0
+        page_views, api_requests = db.session.query(
+            func.count().filter(ActivityLog.event_type == "page_view"),
+            func.count().filter(ActivityLog.event_type == "api_request"),
+        ).select_from(ActivityLog).one()
 
         # Top destinations across all users.
         top_destinations = [
@@ -209,12 +212,6 @@ def stats():
                 func.count(Trip.id).desc()
             ).limit(10).all()
         ]
-
-        # Recent signups (last 7 days).
-        since = datetime.utcnow() - timedelta(days=7)
-        recent_signups = db.session.query(
-            func.count(User.id)
-        ).filter(User.created_at >= since).scalar() or 0
 
         return jsonify({
             "success": True,
@@ -302,7 +299,12 @@ def trips_list():
         limit = _as_int(request.args.get("limit"), 100, 1, 500)
         offset = _as_int(request.args.get("offset"), 0, 0, 100000)
 
-        rows = Trip.query.order_by(Trip.created_at.desc()).limit(limit).offset(offset).all()
+        # The itinerary JSON is not part of this response; do not load it.
+        rows = Trip.query.options(
+            defer(Trip.itinerary),
+            defer(Trip.estimated_cost),
+            defer(Trip.interests),
+        ).order_by(Trip.created_at.desc()).limit(limit).offset(offset).all()
 
         return jsonify({
             "success": True,

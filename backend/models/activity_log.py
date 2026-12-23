@@ -26,7 +26,18 @@ class ActivityLog(db.Model):
     # RETURNING, Row-Level Security would require a SELECT policy covering
     # the writer's own (often anonymous) rows, which would expose other
     # anonymous rows (IP addresses). Reads stay admin-only.
-    __table_args__ = {"implicit_returning": False}
+    #
+    # Every signed-in request inserts a row here, so only indexes that a query
+    # uses are kept. (event_type, created_at) serves the admin log view and
+    # the per-type counts.
+    __table_args__ = (
+        db.Index(
+            "ix_activity_logs_event_type_created_at",
+            "event_type",
+            "created_at",
+        ),
+        {"implicit_returning": False},
+    )
 
     # ============================================================
     # PRIMARY KEY
@@ -44,7 +55,6 @@ class ActivityLog(db.Model):
     event_type = db.Column(
         db.String(30),
         nullable=False,
-        index=True,
     )
 
     # `api_request` -> HTTP path (e.g. "/api/trips/generate")
@@ -52,7 +62,6 @@ class ActivityLog(db.Model):
     path = db.Column(
         db.String(255),
         nullable=True,
-        index=True,
     )
 
     method = db.Column(

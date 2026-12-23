@@ -7,6 +7,7 @@ import '../../core/l10n/app_localizations.dart';
 import '../../core/design/glass/glass_surface.dart';
 import '../../core/design/glass/glass_tokens.dart';
 import '../../core/utils/logger.dart';
+import '../../core/network/ai_error.dart';
 import '../../core/preferences/app_preferences.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/trip_dates.dart';
@@ -28,12 +29,18 @@ class _TripsScreenState extends State<TripsScreen> {
   List<TripModel> _trips = [];
 
   bool _isLoading = true;
-  int? _deletingTripId;
+
+  /// Trips removed from the screen whose deletion the backend has not
+  /// confirmed yet. Hidden from any list that loads meanwhile.
+  final Set<int> _deletingTripIds = {};
 
   String? _errorMessage;
 
   /// Latest load started; an older load's answer is ignored.
   int _loadSeq = 0;
+
+  /// A load that reports its result on screen (skeleton, error) is running.
+  bool _visibleLoad = false;
 
   @override
   void initState() {
@@ -64,13 +71,17 @@ class _TripsScreenState extends State<TripsScreen> {
   /// keeps the current list on screen, with no skeleton, and keeps it if
   /// the reload fails or only offline data is available. If a visible load
   /// is still running, a quiet load takes over its role and stays visible.
+  /// The first load shows the trips saved on this device until the backend
+  /// answers.
   Future<void> _loadTrips({bool quiet = false}) async {
     if (!mounted) return;
 
     final seq = ++_loadSeq;
-    final silent = quiet && !_isLoading;
+    final silent = quiet && !_visibleLoad;
 
     if (!silent) {
+      _visibleLoad = true;
+      if (_trips.isEmpty) _showCachedTrips(seq);
       setState(() {
         _isLoading = true;
         _errorMessage = null;
@@ -86,7 +97,8 @@ class _TripsScreenState extends State<TripsScreen> {
       if (silent && TripService.isOffline) return;
 
       setState(() {
-        _trips = trips;
+        _trips = _withoutDeleting(trips);
+        _visibleLoad = false;
         _isLoading = false;
         _errorMessage = null;
       });
@@ -96,11 +108,25 @@ class _TripsScreenState extends State<TripsScreen> {
       if (!mounted || seq != _loadSeq || silent) return;
 
       setState(() {
+        _visibleLoad = false;
         _isLoading = false;
         _errorMessage = _extractErrorMessage(error);
       });
     }
   }
+
+  /// Replaces the skeleton with the saved trips while load [seq] is running.
+  Future<void> _showCachedTrips(int seq) async {
+    final cached = _withoutDeleting(await _tripService.cachedTrips());
+    if (!mounted || seq != _loadSeq || !_isLoading || cached.isEmpty) return;
+    setState(() {
+      _trips = cached;
+      _isLoading = false;
+    });
+  }
+
+  List<TripModel> _withoutDeleting(List<TripModel> trips) =>
+      trips.where((trip) => !_deletingTripIds.contains(trip.id)).toList();
 
   String _extractErrorMessage(Object error) {
     final message = error.toString();
@@ -136,10 +162,6 @@ class _TripsScreenState extends State<TripsScreen> {
         context.tr('trips.deleteUnable'),
         isError: true,
       );
-      return;
-    }
-
-    if (_deletingTripId != null) {
       return;
     }
 
@@ -225,19 +247,21 @@ class _TripsScreenState extends State<TripsScreen> {
       return;
     }
 
-    setState(() {
-      _deletingTripId = tripId;
-    });
+    // Already being deleted (the dialog was opened twice).
+    if (!_deletingTripIds.add(tripId)) return;
+
+    // Optimistic: the card goes now, and comes back if the backend refuses.
+    final index = _trips.indexWhere((item) => item.id == tripId);
+    setState(() => _trips = _withoutDeleting(_trips));
 
     try {
       await _tripService.deleteTrip(tripId);
 
+      _deletingTripIds.remove(tripId);
       if (!mounted) return;
 
-      setState(() {
-        _trips.removeWhere((item) => item.id == tripId);
-        _deletingTripId = null;
-      });
+      // A list requested before the deletion must not bring the card back.
+      setState(() => _trips.removeWhere((item) => item.id == tripId));
 
       _showMessage(
         context.tr('trips.deleted'),
@@ -245,16 +269,25 @@ class _TripsScreenState extends State<TripsScreen> {
     } catch (error) {
       appLog('DELETE TRIP ERROR: $error');
 
+      _deletingTripIds.remove(tripId);
       if (!mounted) return;
 
-      setState(() {
-        _deletingTripId = null;
-      });
+      if (index >= 0 && !_trips.any((item) => item.id == tripId)) {
+        setState(
+          () => _trips.insert(index.clamp(0, _trips.length), trip),
+        );
+      }
 
       _showMessage(
-        _extractErrorMessage(error),
+        isNetworkFailure(error)
+            ? context.aiErrorMessage(error)
+            : _extractErrorMessage(error),
         isError: true,
       );
+
+      // The backend may know better (deleted on another device, or the
+      // answer was lost): show what it has.
+      _loadTrips(quiet: true);
     }
   }
 
@@ -292,7 +325,8 @@ class _TripsScreenState extends State<TripsScreen> {
 
     if (!mounted) return;
 
-    _loadTrips();
+    // The list stays on screen while it is refreshed.
+    _loadTrips(quiet: true);
   }
 
   void _openPlanner() {
@@ -999,10 +1033,6 @@ class _TripsScreenState extends State<TripsScreen> {
     TripModel trip,
   ) {
     final colors = context.triporaColors;
-    final scheme = Theme.of(context).colorScheme;
-
-    final isDeleting =
-        _deletingTripId == trip.id;
 
     return GlassSurface(
       variant: GlassVariant.card,
@@ -1010,9 +1040,7 @@ class _TripsScreenState extends State<TripsScreen> {
           BorderRadius.circular(GlassRadius.md),
       padding:
           const EdgeInsets.all(20),
-      onTap: isDeleting
-          ? null
-          : () => _openTrip(trip),
+      onTap: () => _openTrip(trip),
       child: Column(
             crossAxisAlignment:
                 CrossAxisAlignment.start,
@@ -1088,18 +1116,7 @@ class _TripsScreenState extends State<TripsScreen> {
 
                   const SizedBox(width: 8),
 
-                  if (isDeleting)
-                    SizedBox(
-                      width: 24,
-                      height: 24,
-                      child:
-                          CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: scheme.primary,
-                      ),
-                    )
-                  else
-                    PopupMenuButton<String>(
+                  PopupMenuButton<String>(
                       tooltip: context.tr(
                         'trips.options',
                       ),

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../core/preferences/app_preferences.dart';
@@ -48,9 +50,15 @@ const Color _summarySecondaryText = Color(0xE6FFFFFF);
 class ExpenseTrackerScreen extends StatefulWidget {
   final TripModel trip;
 
+  /// Called when a new budget starts saving, with a future that completes
+  /// with the saved change, or null if saving failed. It never throws, and
+  /// can complete after this screen is gone.
+  final void Function(Future<BudgetChange?> save)? onBudgetSave;
+
   const ExpenseTrackerScreen({
     super.key,
     required this.trip,
+    this.onBudgetSave,
   });
 
   @override
@@ -64,8 +72,10 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
 
   List<ExpenseModel> _expenses = [];
 
+  /// Always set together. An amount without a currency is a budget whose
+  /// currency nobody knows; it is shown without one, and without totals.
   double? _budgetAmount;
-  String _budgetCurrency = 'USD';
+  String? _budgetCurrency;
 
   bool _isLoading = true;
   String? _error;
@@ -80,13 +90,34 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
     _loadExpenses();
   }
 
-  Future<void> _loadExpenses() async {
-    if (mounted) {
+  /// Expenses whose change the backend has not confirmed yet, by id. New
+  /// ones have a temporary negative id. They cannot be changed again until
+  /// it answers.
+  final Set<int> _pendingIds = {};
+  int _nextTemporaryId = -1;
+  bool _savingBudget = false;
+
+  /// Counts local changes, so a list requested before one is not shown
+  /// after it.
+  int _changeSeq = 0;
+
+  /// Loads the list. A [quiet] load keeps the current one on screen, also
+  /// when it fails.
+  Future<void> _loadExpenses({bool quiet = false}) async {
+    if (!mounted) return;
+
+    // Totals need the exchange rates, and the load at app start may have
+    // failed. Never throws; the screen rebuilds when new rates arrive.
+    unawaited(AppPreferences.instance.ensureRates());
+
+    if (!quiet) {
       setState(() {
         _isLoading = true;
         _error = null;
       });
     }
+
+    final changeSeq = _changeSeq;
 
     try {
       final data = await _expenseService.listExpenses(
@@ -95,11 +126,25 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
 
       if (!mounted) return;
 
+      // Changed while loading: this answer may miss the change, so ask
+      // again, once every change still being saved has finished.
+      if (quiet && _pendingIds.isNotEmpty) {
+        _reloadWhenSettled = true;
+        return;
+      }
+      if (quiet && changeSeq != _changeSeq) {
+        return _loadExpenses(quiet: true);
+      }
+
       final rawList = data['expenses'] is List
           ? data['expenses'] as List
           : const <dynamic>[];
 
-      final rawBudget = data['budgetAmount'];
+      // Only a currency the backend marks as the budget's own is used. It
+      // reports an amount in an unknown currency separately.
+      final known = data['budgetCurrencyKnown'] == true;
+      final rawBudget =
+          data['budgetAmount'] ?? data['unconfirmedBudgetAmount'];
 
       setState(() {
         _expenses = rawList
@@ -112,18 +157,23 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             : null;
 
         _budgetCurrency =
-            data['budgetCurrency']?.toString() ?? 'USD';
+            known && rawBudget is num ? data['budgetCurrency']?.toString() : null;
       });
     } catch (error) {
       appLog('LOAD EXPENSES ERROR: $error');
 
       if (!mounted) return;
 
+      if (quiet) {
+        _showMessage(_expenseErrorMessage(error), isError: true);
+        return;
+      }
+
       setState(() {
         _error = _expenseErrorMessage(error);
       });
     } finally {
-      if (mounted) {
+      if (mounted && !quiet) {
         setState(() {
           _isLoading = false;
         });
@@ -131,28 +181,164 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
     }
   }
 
+  bool _reloadWhenSettled = false;
+
+  /// Shows a change at once, saves it with [save], then keeps the backend's
+  /// version or, if it fails, undoes the change and shows why.
+  ///
+  /// [before] is the expense as it was (null when adding), [after] as it
+  /// will be (null when deleting).
+  Future<void> _applyChange({
+    required ExpenseModel? before,
+    required ExpenseModel? after,
+    required Future<ExpenseModel?> Function() save,
+  }) async {
+    final id = (before ?? after)!.id!;
+    if (!_pendingIds.add(id)) return;
+
+    _changeSeq++;
+    setState(() => _replaceExpense(id, after));
+
+    ExpenseModel? result;
+    Object? failure;
+    try {
+      result = await save();
+    } catch (error) {
+      appLog('CHANGE EXPENSE ERROR: $error');
+      failure = error;
+      result = before;
+    }
+
+    if (failure != null) {
+      _showMessage(_expenseErrorMessage(failure), isError: true);
+    }
+
+    if (!mounted) return;
+
+    _changeSeq++;
+    _pendingIds.remove(id);
+    setState(() => _replaceExpense(id, result));
+
+    if (failure != null) {
+      // The change may have been saved although its answer was lost, or the
+      // expense may be gone: show what the backend has.
+      _reloadWhenSettled = true;
+    }
+
+    if (_reloadWhenSettled && _pendingIds.isEmpty) {
+      _reloadWhenSettled = false;
+      await _loadExpenses(quiet: true);
+    }
+  }
+
+  /// Puts [expense] in place of the one with [id] (null removes it), in the
+  /// backend's order: newest date first, then newest entry.
+  void _replaceExpense(int id, ExpenseModel? expense) {
+    _expenses = [
+      for (final item in _expenses)
+        if (item.id != id && item.id != expense?.id) item,
+      ?expense,
+    ];
+    if (expense == null) return;
+
+    DateTime day(ExpenseModel e) =>
+        DateTime(e.date.year, e.date.month, e.date.day);
+    // An expense still being added has no creation time: it is the newest.
+    final unsaved = DateTime(9999);
+    _expenses.sort((a, b) {
+      final byDate = day(b).compareTo(day(a));
+      return byDate != 0
+          ? byDate
+          : (b.createdAt ?? unsaved).compareTo(a.createdAt ?? unsaved);
+    });
+  }
+
+  /// The currency of everything on this screen: the budget's own, whatever
+  /// the preferred currency is. Without a budget it is the preferred one;
+  /// null when the budget's currency is unknown.
+  String? get _totalsCurrency => _budgetAmount == null
+      ? AppPreferences.instance.currency
+      : _budgetCurrency;
+
+  /// Whether [expense] can never be converted: new expenses cannot have its
+  /// currency any more, and there is no exchange rate for it. It is left out
+  /// of the totals, and the screen says so.
+  bool _isUnsupported(ExpenseModel expense) =>
+      expense.currency != _totalsCurrency &&
+      !AppPreferences.validCurrencies.contains(expense.currency);
+
+  Iterable<ExpenseModel> get _countedExpenses =>
+      _expenses.where((expense) => !_isUnsupported(expense));
+
+  /// Whether every counted expense can be converted into [_totalsCurrency]
+  /// with the rates loaded now. When not, no total may be shown: [AppPreferences.convert] returns the amount
+  /// unchanged without a rate, so a sum would mix currencies.
+  bool get _canTotal {
+    final currency = _totalsCurrency;
+    return currency != null &&
+        _countedExpenses.every(
+          (expense) => AppPreferences.instance.canConvert(
+            expense.currency,
+            to: currency,
+          ),
+        );
+  }
+
+  /// [expense]'s amount in [_totalsCurrency]. Only meaningful when
+  /// [_canTotal].
+  double _inBudgetCurrency(ExpenseModel expense) {
+    return AppPreferences.instance.convert(
+      expense.amount,
+      from: expense.currency,
+      to: _totalsCurrency,
+    );
+  }
+
+  /// In [_totalsCurrency]. Only meaningful when [_canTotal].
+  ///
+  /// Rounded to cents: conversion can leave a tiny excess, which would count
+  /// as over budget when exactly the budget is spent.
   double get _totalSpent {
-    return _expenses.fold(
-      0.0,
-      (sum, expense) => sum + expense.amount,
+    return _format(
+      _countedExpenses.fold(
+        0.0,
+        (sum, expense) => sum + _inBudgetCurrency(expense),
+      ),
     );
   }
 
-  String _formatAmount(double amount, [String? from]) {
-    return AppPreferences.instance.formatMoney(
-      amount,
-      from: from ?? _budgetCurrency,
+  /// [amount], which is in [_totalsCurrency]. No symbol if that is unknown.
+  String _formatAmount(double amount) {
+    final currency = _totalsCurrency;
+    if (currency == null) return amount.toStringAsFixed(2);
+    return AppPreferences.instance
+        .formatMoney(amount, from: currency, to: currency);
+  }
+
+  /// [expense]'s amount in [_totalsCurrency], or in its own currency when it
+  /// cannot be converted.
+  String _formatExpense(ExpenseModel expense) {
+    final prefs = AppPreferences.instance;
+    final currency = _totalsCurrency;
+    return prefs.formatMoney(
+      expense.amount,
+      from: expense.currency,
+      to: currency != null && prefs.canConvert(expense.currency, to: currency)
+          ? currency
+          : expense.currency,
     );
   }
 
+  /// In [_totalsCurrency]. Only meaningful when [_canTotal].
   Map<String, double> _categoryTotals() {
     final totals = <String, double>{};
 
-    for (final expense in _expenses) {
+    for (final expense in _countedExpenses) {
+      final amount = _inBudgetCurrency(expense);
       totals.update(
         expense.category,
-        (value) => value + expense.amount,
-        ifAbsent: () => expense.amount,
+        (value) => value + amount,
+        ifAbsent: () => amount,
       );
     }
 
@@ -181,6 +367,8 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
   Future<void> _openExpenseSheet([
     ExpenseModel? existing,
   ]) async {
+    if (_pendingIds.contains(existing?.id)) return;
+
     if (_budgetAmount == null) {
       await _editBudget();
 
@@ -195,7 +383,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       backgroundColor: Colors.transparent,
       builder: (_) => _ExpenseFormSheet(
         existing: existing,
-        currency: _budgetCurrency,
+        currency: _budgetCurrency ?? AppPreferences.instance.currency,
         availableCurrencies: AppPreferences.validCurrencies,
       ),
     );
@@ -204,33 +392,48 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       return;
     }
 
-    try {
-      if (existing == null) {
-        await _expenseService.createExpense(
-          tripId: widget.trip.id!,
+    final tripId = widget.trip.id!;
+
+    if (existing == null) {
+      await _applyChange(
+        before: null,
+        after: ExpenseModel(
+          id: _nextTemporaryId--,
+          tripId: tripId,
+          amount: saved.amount,
+          currency: saved.currency,
+          category: saved.category,
+          description: saved.description,
+          date: saved.date,
+          paymentMethod: saved.paymentMethod,
+        ),
+        save: () => _expenseService.createExpense(
+          tripId: tripId,
           expense: saved,
-        );
-      } else {
-        await _expenseService.updateExpense(
+        ),
+      );
+    } else {
+      await _applyChange(
+        before: existing,
+        after: existing.copyWith(
+          amount: saved.amount,
+          currency: saved.currency,
+          category: saved.category,
+          description: saved.description,
+          date: saved.date,
+          paymentMethod: saved.paymentMethod,
+        ),
+        save: () => _expenseService.updateExpense(
           expenseId: existing.id!,
           expense: saved,
-        );
-      }
-
-      await _loadExpenses();
-    } catch (error) {
-      appLog('SAVE EXPENSE ERROR: $error');
-
-      if (!mounted) return;
-
-      _showMessage(
-        _expenseErrorMessage(error),
-        isError: true,
+        ),
       );
     }
   }
 
   Future<void> _deleteExpense(ExpenseModel expense) async {
+    if (_pendingIds.contains(expense.id)) return;
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -275,74 +478,88 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       return;
     }
 
-    try {
-      await _expenseService.deleteExpense(
-        expense.id!,
-      );
-
-      await _loadExpenses();
-    } catch (error) {
-      appLog('DELETE EXPENSE ERROR: $error');
-
-      if (!mounted) return;
-
-      _showMessage(
-        _expenseErrorMessage(error),
-        isError: true,
-      );
-    }
+    await _applyChange(
+      before: expense,
+      after: null,
+      save: () async {
+        await _expenseService.deleteExpense(expense.id!);
+        return null;
+      },
+    );
   }
 
   Future<void> _editBudget() async {
-    final saved = await showModalBottomSheet<double>(
+    if (_savingBudget) return;
+
+    final change = await showModalBottomSheet<BudgetChange>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => _BudgetSheet(
         current: _budgetAmount,
-        currency: _budgetCurrency,
+        // A new budget starts in the preferred currency. An unknown currency
+        // is left empty: only the user can tell which one it is.
+        currency: _totalsCurrency,
       ),
     );
 
-    if (saved == null || !mounted) {
+    if (change == null || !mounted) {
       return;
     }
 
+    final previous = (amount: _budgetAmount, currency: _budgetCurrency);
+    final budget = change.budget;
+    if (budget?.amount == previous.amount &&
+        budget?.currency == previous.currency) {
+      return; // Saved without changing anything.
+    }
+
+    // Shown and usable at once; saved in the background.
+    setState(() {
+      _budgetAmount = budget?.amount;
+      _budgetCurrency = budget?.currency;
+      _savingBudget = true;
+    });
+    final save = _saveBudget(change, previous);
+    widget.onBudgetSave?.call(save);
+  }
+
+  Future<BudgetChange?> _saveBudget(
+    BudgetChange change,
+    ({double? amount, String? currency}) previous,
+  ) async {
     try {
       final trip = widget.trip;
 
-      final updated = TripModel(
-        id: trip.id,
-        destination: trip.destination,
-        startDate: trip.startDate,
-        endDate: trip.endDate,
-        travelers: trip.travelers,
-        budget: trip.budget,
-        travelStyle: trip.travelStyle,
-        interests: trip.interests,
-        budgetAmount: saved,
-        itinerary: trip.itinerary,
-        estimatedCost: trip.estimatedCost,
-        createdAt: trip.createdAt,
-      );
-
-      await _tripService.updateTrip(
+      final stored = await _tripService.updateTrip(
         tripId: trip.id!,
-        trip: updated,
+        trip: trip.withBudget(change.budget),
+        budgetChanged: true,
       );
+      if (stored.budgetCurrency != change.budget?.currency) {
+        // A backend that does not know the field: nothing was confirmed.
+        throw StateError('Budget currency was not saved.');
+      }
 
-      await _loadExpenses();
+      if (mounted) setState(() => _savingBudget = false);
+      return change;
     } catch (error) {
       appLog('UPDATE BUDGET ERROR: $error');
 
-      if (!mounted) return;
-
       // updateTrip can rebuild the itinerary with the AI: show only the
       // central localized message, never raw exception text.
-      _showMessage(
-        context.aiErrorMessage(error),
-        isError: true,
-      );
+      _showMessage(aiErrorMessage(error), isError: true);
+
+      if (mounted) {
+        setState(() {
+          _budgetAmount = previous.amount;
+          _budgetCurrency = previous.currency;
+          _savingBudget = false;
+        });
+        // The budget may have been saved although its answer was lost.
+        unawaited(_loadExpenses(quiet: true));
+      }
+      return null;
     }
   }
 
@@ -357,25 +574,36 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
         return message.substring('Exception: '.length);
       }
     }
-    return context.aiErrorMessage(error);
+    return aiErrorMessage(error);
+  }
+
+  /// Kept because a change can fail after the user left this screen, and
+  /// they saw it succeed: the message must still appear.
+  late ScaffoldMessengerState _messenger;
+  late Color _errorColor;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _messenger = ScaffoldMessenger.of(context);
+    _errorColor =
+        Theme.of(context).extension<AppStatusColors>()?.error ??
+            AppColors.error;
   }
 
   void _showMessage(
     String message, {
     bool isError = false,
   }) {
-    ScaffoldMessenger.of(context)
+    if (!_messenger.mounted) return;
+
+    _messenger
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           content: Text(message),
           behavior: SnackBarBehavior.floating,
-          backgroundColor: isError
-              ? Theme.of(context)
-                      .extension<AppStatusColors>()
-                      ?.error ??
-                  AppColors.error
-              : null,
+          backgroundColor: isError ? _errorColor : null,
         ),
       );
   }
@@ -404,7 +632,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
         actions: [
           IconButton(
             tooltip: context.tr('expense.setTripBudget'),
-            onPressed: _isLoading ? null : _editBudget,
+            onPressed: _isLoading || _savingBudget ? null : _editBudget,
             icon: const Icon(
               Icons.savings_outlined,
             ),
@@ -466,13 +694,14 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       );
     }
 
-    final categories = _categoryTotals().entries.toList()
-      ..sort(
+    final categories = [
+      if (_canTotal) ..._categoryTotals().entries,
+    ]..sort(
         (a, b) => b.value.compareTo(a.value),
       );
 
     return RefreshIndicator(
-      onRefresh: _loadExpenses,
+      onRefresh: () => _loadExpenses(quiet: true),
       child: LayoutBuilder(
         builder: (context, constraints) {
           final gutter = TriporaBreakpoints.gutterFor(
@@ -491,6 +720,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
         children: [
           _buildSummaryCard(colors),
           const SizedBox(height: 16),
+          ..._buildUnsupportedNote(colors),
           if (categories.isNotEmpty) ...[
             _buildCategoryBreakdown(
               colors,
@@ -498,12 +728,47 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             ),
             const SizedBox(height: 16),
           ],
-          _buildExpenseList(colors),
+          ..._buildExpenseList(colors),
         ],
       );
         },
       ),
     );
+  }
+
+  /// Says which expenses the totals leave out, and why.
+  List<Widget> _buildUnsupportedNote(TriporaColors colors) {
+    // Without a known currency there are no totals to leave them out of.
+    if (_totalsCurrency == null) return const [];
+    final currencies = {
+      for (final expense in _expenses)
+        if (_isUnsupported(expense)) expense.currency,
+    };
+    if (currencies.isEmpty) return const [];
+
+    return [
+      Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.info_outline, size: 18, color: colors.textSecondary),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              context.tr(
+                'expense.notInTotals',
+                params: {'currencies': currencies.join(', ')},
+              ),
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.4,
+                color: colors.textSecondary,
+              ),
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 16),
+    ];
   }
 
   Widget _buildSummaryCard(
@@ -568,7 +833,8 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
       );
     }
 
-    final spent = _totalSpent;
+    final canTotal = _canTotal;
+    final spent = canTotal ? _totalSpent : 0.0;
     final ratio = budget > 0 ? spent / budget : 0.0;
     final overBudget = ratio > 1.0;
 
@@ -652,6 +918,37 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
                   color: Colors.white,
                 ),
               ),
+              if (!canTotal) ...[
+                const SizedBox(height: 12),
+                Text(
+                  context.tr(
+                    _budgetCurrency == null
+                        ? 'expense.budgetCurrencyUnknown'
+                        : 'expense.ratesUnavailable',
+                  ),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: _summarySecondaryText,
+                    height: 1.4,
+                  ),
+                ),
+                if (_budgetCurrency == null) ...[
+                  const SizedBox(height: 16),
+                  ElevatedButton(
+                    onPressed: _editBudget,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      foregroundColor: const Color(0xFF0B1220),
+                      minimumSize: const Size(0, 44),
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(context.tr('expense.chooseCurrency')),
+                  ),
+                ],
+              ] else ...[
               const SizedBox(height: 18),
               Row(
                 mainAxisAlignment:
@@ -827,6 +1124,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
                   ),
                 ),
               ],
+              ],
             ],
           ),
         );
@@ -896,11 +1194,13 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
     );
   }
 
-  Widget _buildExpenseList(
+  /// One entry per list item, so the page only builds the visible ones.
+  List<Widget> _buildExpenseList(
     TriporaColors colors,
   ) {
     if (_expenses.isEmpty) {
-      return Container(
+      return [
+        Container(
         padding: const EdgeInsets.all(20),
         decoration: BoxDecoration(
           color: colors.surface,
@@ -944,12 +1244,11 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             ),
           ],
         ),
-      );
+      ),
+      ];
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
+    return [
         Text(
           context.tr('expense.allExpenses'),
           style: TextStyle(
@@ -965,10 +1264,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             icon: _categoryIcon(
               expense.category,
             ),
-            formattedAmount: _formatAmount(
-              expense.amount,
-              expense.currency,
-            ),
+            formattedAmount: _formatExpense(expense),
             onTap: () => _openExpenseSheet(
               expense,
             ),
@@ -977,8 +1273,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             ),
           ),
         ),
-      ],
-    );
+    ];
   }
 
   Widget _buildExpenseTile({
@@ -989,8 +1284,17 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
     required VoidCallback onDelete,
   }) {
     final colors = context.triporaColors;
+    // Dimmed and locked until the backend confirms the change.
+    final pending = _pendingIds.contains(expense.id);
 
-    return Container(
+    return AnimatedOpacity(
+      key: ValueKey(expense.id),
+      opacity: pending ? 0.6 : 1,
+      duration: GlassMotion.resolve(
+        context,
+        const Duration(milliseconds: 150),
+      ),
+      child: Container(
       margin: const EdgeInsets.only(
         bottom: 10,
       ),
@@ -1005,7 +1309,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(14),
-          onTap: onTap,
+          onTap: pending ? null : onTap,
           child: Padding(
             padding: const EdgeInsets.symmetric(
               horizontal: 14,
@@ -1121,7 +1425,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
                   tooltip: context.tr(
                     'common.delete',
                   ),
-                  onPressed: onDelete,
+                  onPressed: pending ? null : onDelete,
                   iconSize: 18,
                   color: colors.textMuted,
                   icon: const Icon(
@@ -1134,6 +1438,7 @@ class _ExpenseTrackerScreenState extends State<ExpenseTrackerScreen> {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -1371,7 +1676,12 @@ class _ExpenseFormSheetState
                     labelText:
                         context.tr('expense.currency'),
                   ),
-                  items: widget.availableCurrencies
+                  items: {
+                    // An older expense keeps a currency that new ones
+                    // cannot have any more.
+                    if (widget.existing != null) widget.existing!.currency,
+                    ...widget.availableCurrencies,
+                  }
                       .map(
                         (currency) =>
                             DropdownMenuItem<String>(
@@ -1533,11 +1843,13 @@ class _ExpenseFormSheetState
 
 class _BudgetSheet extends StatefulWidget {
   final double? current;
-  final String currency;
+
+  /// Null when unknown: the user then has to choose one.
+  final String? currency;
 
   const _BudgetSheet({
     this.current,
-    required this.currency,
+    this.currency,
   });
 
   @override
@@ -1549,6 +1861,10 @@ class _BudgetSheetState extends State<_BudgetSheet> {
   final _formKey = GlobalKey<FormState>();
 
   late final TextEditingController _budgetController;
+  late String? _currency =
+      AppPreferences.validCurrencies.contains(widget.currency)
+          ? widget.currency
+          : null;
 
   @override
   void initState() {
@@ -1576,8 +1892,13 @@ class _BudgetSheetState extends State<_BudgetSheet> {
 
     Navigator.pop(
       context,
-      double.parse(
-        value.toStringAsFixed(2),
+      (
+        budget: (
+          amount: double.parse(
+            value.toStringAsFixed(2),
+          ),
+          currency: _currency!,
+        ),
       ),
     );
   }
@@ -1628,12 +1949,7 @@ class _BudgetSheetState extends State<_BudgetSheet> {
                   decimal: true,
                 ),
                 decoration: InputDecoration(
-                  labelText: context.tr(
-                    'expense.budgetCurrency',
-                    params: {
-                      'currency': widget.currency,
-                    },
-                  ),
+                  labelText: context.tr('expense.tripBudget'),
                   hintText: '0.00',
                 ),
                 validator: (value) {
@@ -1651,6 +1967,35 @@ class _BudgetSheetState extends State<_BudgetSheet> {
                 },
               ),
 
+              const SizedBox(height: 16),
+
+              DropdownButtonFormField<String>(
+                key: const Key('budget-currency'),
+                isExpanded: true,
+                initialValue: _currency,
+                decoration: InputDecoration(
+                  labelText: context.tr('expense.currency'),
+                  // The number stays as typed; say so when that matters.
+                  helperText: widget.current != null &&
+                          widget.currency != null &&
+                          _currency != widget.currency
+                      ? context.tr('expense.budgetNotConverted')
+                      : null,
+                  helperMaxLines: 3,
+                ),
+                items: [
+                  for (final currency in AppPreferences.validCurrencies)
+                    DropdownMenuItem<String>(
+                      value: currency,
+                      child: Text(currency),
+                    ),
+                ],
+                validator: (value) => value == null
+                    ? context.tr('expense.chooseCurrency')
+                    : null,
+                onChanged: (value) => setState(() => _currency = value),
+              ),
+
               const SizedBox(height: 20),
 
               SizedBox(
@@ -1663,6 +2008,21 @@ class _BudgetSheetState extends State<_BudgetSheet> {
                   ),
                 ),
               ),
+
+              if (widget.current != null) ...[
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: () => Navigator.pop<BudgetChange>(
+                    context,
+                    (budget: null),
+                  ),
+                  style: TextButton.styleFrom(
+                    foregroundColor: colors.appStatus.error,
+                    minimumSize: const Size(0, 44),
+                  ),
+                  child: Text(context.tr('expense.removeBudget')),
+                ),
+              ],
             ],
           ),
         ),

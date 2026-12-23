@@ -20,10 +20,11 @@ EXPENSE_CATEGORIES = (
 
 PAYMENT_METHODS = ("cash", "card", "mobile", "other")
 
+# Currencies a new expense can have: exactly those the app can convert (see
+# routes/rates.py). Other codes were accepted in the past, so stored expenses
+# may still have one.
 VALID_CURRENCIES = (
-    "USD", "EUR", "GBP", "JPY", "CNY", "INR", "CAD", "AUD",
-    "CHF", "SEK", "NOK", "DKK", "SGD", "HKD", "NZD", "KRW",
-    "BRL", "MXN", "ZAR", "AED", "SAR", "TRY",
+    "USD", "EUR", "GBP", "CAD", "AUD", "AED", "JPY", "CHF", "INR", "CFA",
 )
 
 

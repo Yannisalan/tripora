@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -5,6 +7,7 @@ import '../../core/auth/login_gate.dart';
 import '../../core/l10n/app_localizations.dart';
 import '../../core/design/glass/glass_surface.dart';
 import '../../core/design/glass/glass_tokens.dart';
+import '../../core/network/ai_error.dart';
 import '../../core/preferences/app_preferences.dart';
 import '../../core/theme/app_theme.dart';
 import '../../routes/app_routes.dart';
@@ -44,10 +47,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
   final TextEditingController _confirmPasswordController =
       TextEditingController();
 
+  bool _loadStarted = false;
+
+  /// Loads the profile when its tab is first opened: the shell mounts every
+  /// tab at launch. On a device with no saved preferences it loads at once,
+  /// because loading applies the account's language and currency.
   @override
-  void initState() {
-    super.initState();
-    _loadProfile();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_loadStarted) return;
+    if (Visibility.of(context) || !AppPreferences.instance.loadedFromStorage) {
+      _loadStarted = true;
+      _loadProfile();
+    }
   }
 
   @override
@@ -147,6 +159,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _nameController.text = (user['name'] ?? '').toString();
       _emailController.text = (user['email'] ?? '').toString();
 
+      _savedPreferences = (
+        language: (user['preferredLanguage'] ?? 'en').toString().trim(),
+        currency: (user['preferredCurrency'] ?? 'USD').toString().trim(),
+      );
+
       await AppPreferences.instance.setLanguage(
         (user['preferredLanguage'] ?? 'en').toString().trim(),
       );
@@ -178,26 +195,66 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
-  Future<void> _syncPreferences() async {
-    try {
-      await _authService.updateCurrentUser(
-        preferredLanguage: AppPreferences.instance.language,
-        preferredCurrency: AppPreferences.instance.currency,
-      );
+  /// Language and currency the account is known to have. Restored when a
+  /// newer choice cannot be saved.
+  ({String language, String currency})? _savedPreferences;
+  bool _syncingPreferences = false;
+  bool _preferencesChangedAgain = false;
 
-      if (!mounted) return;
+  /// Applies a language or currency at once and saves it in the background.
+  ///
+  /// One request runs at a time; choices made meanwhile are sent together
+  /// afterwards, so the last one always wins. If saving fails, the screen
+  /// goes back to the last saved choice and shows why.
+  Future<void> _changePreferences({String? language, String? currency}) async {
+    final prefs = AppPreferences.instance;
+    _savedPreferences ??=
+        (language: prefs.language, currency: prefs.currency);
 
-      setState(() {
-        _successMessage = context.tr('profile.prefSynced');
-      });
-    } catch (error) {
-      if (!mounted) return;
+    if (language != null) unawaited(prefs.setLanguage(language));
+    if (currency != null) unawaited(prefs.setCurrency(currency));
 
-      setState(() {
-        _errorMessage =
-            error.toString().replaceFirst('Exception: ', '').trim();
-      });
+    _preferencesChangedAgain = true;
+    if (_syncingPreferences) return;
+    _syncingPreferences = true;
+
+    Object? failure;
+    // Stops once this screen is gone: after a logout the next request would
+    // be sent for whoever signs in next.
+    while (_preferencesChangedAgain && mounted) {
+      _preferencesChangedAgain = false;
+      failure = null;
+      final sent = (language: prefs.language, currency: prefs.currency);
+      try {
+        await _authService.updateCurrentUser(
+          preferredLanguage: sent.language,
+          preferredCurrency: sent.currency,
+        );
+        _savedPreferences = sent;
+      } catch (error) {
+        failure = error;
+      }
     }
+    _syncingPreferences = false;
+
+    if (!mounted) return;
+
+    if (failure != null) {
+      final saved = _savedPreferences!;
+      // Not awaited, so a new choice cannot slip in between the two.
+      unawaited(prefs.setLanguage(saved.language));
+      unawaited(prefs.setCurrency(saved.currency));
+    }
+
+    setState(() {
+      _successMessage =
+          failure == null ? context.tr('profile.prefSynced') : null;
+      _errorMessage = failure == null
+          ? null
+          : isNetworkFailure(failure)
+              ? context.aiErrorMessage(failure)
+              : failure.toString().replaceFirst('Exception: ', '').trim();
+    });
   }
 
   Future<void> _logout() async {
@@ -658,10 +715,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                   ],
                                   onChanged: (value) {
                                     if (value != null) {
-                                      AppPreferences.instance
-                                          .setLanguage(value);
-
-                                      _syncPreferences();
+                                      _changePreferences(language: value);
                                     }
                                   },
                                 ),
@@ -758,10 +812,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                   ],
                                   onChanged: (value) {
                                     if (value != null) {
-                                      AppPreferences.instance
-                                          .setCurrency(value);
-
-                                      _syncPreferences();
+                                      _changePreferences(currency: value);
                                     }
                                   },
                                 ),
