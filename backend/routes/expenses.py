@@ -1,6 +1,6 @@
 import logging
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, jsonify, request
@@ -73,19 +73,42 @@ def _commit_expense(expense):
     return data
 
 
-def _parse_expense_payload(data, partial=False, current_currency=None):
+# The UTC offsets in use around the world, in minutes: UTC-12 to UTC+14.
+_MIN_UTC_OFFSET = -12 * 60
+_MAX_UTC_OFFSET = 14 * 60
+
+
+def _latest_expense_date(utc_offset_minutes):
+    """Return today's date where the user is.
+
+    Older apps send no offset. For them, and for an unusable one, this is
+    today's date in the earliest timezone, so nobody's today is refused.
+    """
+    if (
+        type(utc_offset_minutes) is not int
+        or not _MIN_UTC_OFFSET <= utc_offset_minutes <= _MAX_UTC_OFFSET
+    ):
+        utc_offset_minutes = _MAX_UTC_OFFSET
+    return (
+        datetime.utcnow() + timedelta(minutes=utc_offset_minutes)
+    ).date()
+
+
+def _parse_expense_payload(data, partial=False, current_currency=None,
+                           current_date=None):
     """Validate/create an update dict for an Expense.
 
     ``partial=True`` means every field is optional (PATCH semantics).
     ``current_currency`` is what the expense being edited has now: it may
     keep that currency even if new expenses can no longer use it.
+    ``current_date`` is its date, which it may also keep: the user may have
+    travelled to a timezone where that day has not begun.
     Returns (update_dict, errors_message_or_None).
     """
     if not data:
         return None, "No expense data provided."
 
     update = {}
-    now = datetime.utcnow()
 
     amount = data.get("amount")
     if amount is not None or not partial:
@@ -141,7 +164,9 @@ def _parse_expense_payload(data, partial=False, current_currency=None):
             date_value = date.fromisoformat(str(expense_date)[:10])
         except (ValueError, TypeError):
             return None, "Invalid date format."
-        if date_value > now.date():
+        if date_value != current_date and date_value > _latest_expense_date(
+            data.get("utcOffsetMinutes")
+        ):
             return None, "Expense date cannot be in the future."
         update["date"] = date_value
     else:
@@ -384,7 +409,10 @@ def update_expense(expense_id):
         data = request.get_json(silent=True)
 
         update, error = _parse_expense_payload(
-            data, partial=True, current_currency=expense.currency
+            data,
+            partial=True,
+            current_currency=expense.currency,
+            current_date=expense.date,
         )
         if error:
             return jsonify({
