@@ -407,6 +407,8 @@ void main() {
       await tester.tap(save);
       await settle(tester);
       expect(sent?['budgetAmount'], 2400);
+      expect(sent?['budgetCurrency'], 'EUR');
+      expect(sent?['budgetChanged'], false);
     }, () => MockClient((request) async {
           if (request.method == 'PATCH') {
             sent = jsonDecode(request.body) as Map<String, dynamic>;
@@ -462,6 +464,8 @@ void main() {
       await http.runWithClient(() async {
         await changeBudgetAndReturn(tester);
         expect(patches.single['budgetAmount'], 3000);
+        expect(patches.single['budgetCurrency'], 'EUR');
+        expect(patches.single['budgetChanged'], true);
         // Both saves send the whole trip, so they never overlap.
         expect(editButton(tester).onPressed, isNull);
 
@@ -479,6 +483,8 @@ void main() {
         await tester.tap(save);
         await settle(tester);
         expect(patches[1]['budgetAmount'], 3000);
+        expect(patches[1]['budgetCurrency'], 'EUR');
+        expect(patches[1]['budgetChanged'], false);
         answers[1].complete(reply({'success': true, 'trip': sampleTripJson}));
         await settle(tester);
       }, client);
@@ -528,6 +534,7 @@ void main() {
             final body = {
               'budgetAmount': 2400,
               'budgetCurrency': 'USD',
+              'budgetCurrencyKnown': true,
               'expenses': List.of(server),
             };
             await listGate?.future;

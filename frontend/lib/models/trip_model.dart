@@ -2,6 +2,13 @@ import 'dart:convert';
 
 import '../core/utils/trip_dates.dart';
 
+/// A budget with its own currency. The two always travel together, so an
+/// amount can never end up under another currency.
+typedef TripBudget = ({double amount, String currency});
+
+/// A change the user made to a budget: a new one, or null when removed.
+typedef BudgetChange = ({TripBudget? budget});
+
 class TripModel {
   final int? id;
 
@@ -15,6 +22,11 @@ class TripModel {
   final String travelStyle;
 
   final double? budgetAmount;
+
+  /// Currency of [budgetAmount]. Null next to an amount means unknown until
+  /// the owner confirms it: the original currency cannot be established, or an
+  /// older app, which cannot provide it, changed or added the amount.
+  final String? budgetCurrency;
 
   final List<String> interests;
 
@@ -33,6 +45,7 @@ class TripModel {
     required this.budget,
     required this.travelStyle,
     this.budgetAmount,
+    this.budgetCurrency,
     this.interests = const [],
     this.itinerary = const [],
     this.estimatedCost,
@@ -61,14 +74,15 @@ class TripModel {
   // ============================================================
 
   /// This trip with another expense budget.
-  TripModel withBudgetAmount(double? amount) => TripModel(
+  TripModel withBudget(TripBudget? saved) => TripModel(
         id: id,
         destination: destination,
         startDate: startDate,
         endDate: endDate,
         travelers: travelers,
         budget: budget,
-        budgetAmount: amount,
+        budgetAmount: saved?.amount,
+        budgetCurrency: saved?.currency,
         travelStyle: travelStyle,
         interests: interests,
         itinerary: itinerary,
@@ -86,6 +100,8 @@ class TripModel {
       'travelStyle': travelStyle,
       'interests': interests,
       'budgetAmount': budgetAmount,
+      // Sent even when null: that tells the backend the currency is unknown.
+      'budgetCurrency': budgetCurrency,
     };
   }
 
@@ -104,6 +120,7 @@ class TripModel {
       'travelStyle': travelStyle,
       'interests': interests,
       'budgetAmount': budgetAmount,
+      'budgetCurrency': budgetCurrency,
       'itinerary': itinerary,
       'estimatedCost': estimatedCost,
       'createdAt': createdAt?.toIso8601String(),
@@ -263,6 +280,9 @@ class TripModel {
       parsedBudgetAmount = double.tryParse(rawBudgetAmount);
     }
 
+    final parsedBudgetCurrency =
+        json['budgetCurrency']?.toString().trim().toUpperCase() ?? '';
+
     // ----------------------------------------------------------
     // TRAVEL STYLE
     // ----------------------------------------------------------
@@ -331,6 +351,9 @@ class TripModel {
       budget: parsedBudget,
       travelStyle: parsedTravelStyle,
       budgetAmount: parsedBudgetAmount,
+      budgetCurrency: parsedBudgetAmount == null || parsedBudgetCurrency.isEmpty
+          ? null
+          : parsedBudgetCurrency,
       interests: parsedInterests,
       itinerary: parsedItinerary,
       estimatedCost: parsedEstimatedCost,

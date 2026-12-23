@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
@@ -48,7 +49,12 @@ def _get_owned_trip_or_404(trip_id, user_id):
     Loads only what expenses need; the itinerary JSON is most of a trip row.
     """
     return Trip.query.options(
-        load_only(Trip.id, Trip.destination, Trip.budget_amount)
+        load_only(
+            Trip.id,
+            Trip.destination,
+            Trip.budget_amount,
+            Trip.budget_currency,
+        )
     ).filter_by(
         id=trip_id,
         user_id=user_id,
@@ -67,10 +73,12 @@ def _commit_expense(expense):
     return data
 
 
-def _parse_expense_payload(data, partial=False):
+def _parse_expense_payload(data, partial=False, current_currency=None):
     """Validate/create an update dict for an Expense.
 
     ``partial=True`` means every field is optional (PATCH semantics).
+    ``current_currency`` is what the expense being edited has now: it may
+    keep that currency even if new expenses can no longer use it.
     Returns (update_dict, errors_message_or_None).
     """
     if not data:
@@ -96,7 +104,12 @@ def _parse_expense_payload(data, partial=False):
     currency = data.get("currency")
     if currency is not None or not partial:
         clean_currency = str(currency or "USD").strip().upper()
-        if clean_currency not in VALID_CURRENCIES:
+        if clean_currency not in (*VALID_CURRENCIES, current_currency):
+            # Named only when it looks like a code; other input is not echoed.
+            if re.fullmatch(r"[A-Z]{3}", clean_currency):
+                return None, "Currency {} is not supported.".format(
+                    clean_currency
+                )
             return None, "Currency is invalid."
         update["currency"] = clean_currency
     else:
@@ -174,11 +187,28 @@ def get_trip_expenses(trip_id):
                 "message": "Trip not found.",
             }), 404
 
-        from models.user import User
-        owner = db.session.get(User, user_id)
-        budget_currency = (
-            owner.preferred_currency if owner is not None else "USD"
+        budget_amount = (
+            float(trip.budget_amount)
+            if trip.budget_amount is not None
+            else None
         )
+        budget_currency = trip.budget_currency
+        unconfirmed_amount = None
+
+        if budget_amount is None or budget_currency is None:
+            # No budget, or one in an unknown currency. Older apps put a
+            # currency symbol on any budgetAmount they receive, so they must
+            # not receive this one; newer apps read unconfirmedBudgetAmount
+            # and ask for the currency. budgetCurrency is then only the label
+            # older apps show when a budget is entered.
+            unconfirmed_amount = budget_amount
+            budget_amount = None
+
+            from models.user import User
+            owner = db.session.get(User, user_id)
+            budget_currency = (
+                owner.preferred_currency if owner is not None else "USD"
+            )
 
         expenses = Expense.query.filter_by(
             trip_id=trip_id,
@@ -192,12 +222,11 @@ def get_trip_expenses(trip_id):
             "success": True,
             "count": len(expenses),
             "expenses": [e.to_dict() for e in expenses],
-            "budgetAmount": (
-                float(trip.budget_amount)
-                if trip.budget_amount is not None
-                else None
-            ),
+            "budgetAmount": budget_amount,
             "budgetCurrency": budget_currency,
+            # True: budgetCurrency really is the budget's own currency.
+            "budgetCurrencyKnown": budget_amount is not None,
+            "unconfirmedBudgetAmount": unconfirmed_amount,
             "tripTitle": trip.destination,
         }), 200
 
@@ -354,7 +383,9 @@ def update_expense(expense_id):
 
         data = request.get_json(silent=True)
 
-        update, error = _parse_expense_payload(data, partial=True)
+        update, error = _parse_expense_payload(
+            data, partial=True, current_currency=expense.currency
+        )
         if error:
             return jsonify({
                 "success": False,

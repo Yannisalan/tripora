@@ -497,15 +497,19 @@ class TripService {
   // PATCH /api/trips/<tripId>
   // ============================================================
 
+  /// Every save sends the whole trip, but the backend only touches the
+  /// budget when [budgetChanged] says the user set or removed it. [trip] may
+  /// hold an older budget than the one another device has saved since.
   Future<TripModel> updateTrip({
     required int tripId,
     required TripModel trip,
+    bool budgetChanged = false,
   }) async {
     final epoch = _sessionEpoch;
     final response = await _resyncIfOutcomeUnknown(sendAiRequest(
       () => ApiClient.instance.patch(
         Uri.parse('$baseUrl/api/trips/$tripId'),
-        body: jsonEncode(trip.toJson()),
+        body: jsonEncode({...trip.toJson(), 'budgetChanged': budgetChanged}),
       ),
       timeout: aiRequestTimeout,
     ));

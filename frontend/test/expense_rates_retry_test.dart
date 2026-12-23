@@ -50,6 +50,7 @@ void main() {
       return reply({
         'budgetAmount': 10000,
         'budgetCurrency': 'EUR',
+        'budgetCurrencyKnown': true,
         'expenses': [
           {
             'id': 1,

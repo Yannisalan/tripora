@@ -457,10 +457,48 @@ Resend); without one, password reset is unavailable.
 > provider, only change `MAIL_HOST`/`MAIL_PORT`/`MAIL_USER`/`MAIL_PASSWORD`/
 > `MAIL_FROM` — no code changes needed.
 
+### Budget currency (migration `a4b5c6d7e8f9`)
+
+`trips.budget_currency` stores the currency of `trips.budget_amount`. NULL next
+to an amount means the currency is unknown, and the app asks the owner to
+choose it. That is the case for:
+
+- an existing budget whose original currency cannot be established;
+- a budget amount changed by an older app, which cannot provide its currency;
+- a budget added by an older app to an existing trip that had none.
+
+Do not fill it in by hand from the account currency or `estimated_cost`;
+neither is proof.
+
+**Deploy in this order**, checking each step before the next:
+
+1. **Migration.** `flask db upgrade` as the owner. From `e2f3a4b5c6d7` it also
+   applies `f3a4b5c6d7e8` (performance indexes, built concurrently). It
+   changes no existing row. Take a Neon branch as a backup first, and avoid
+   running it during a long transaction: adding the column needs a short
+   exclusive lock on `trips`.
+2. **Backend.** It fails on every trip query if the column is missing.
+3. **Frontend.** On an older backend it shows every budget as "currency
+   unknown" and cannot save a currency.
+
+**Rolling back**
+
+- **Frontend or backend:** redeploy the previous version and leave the column
+  in place. Older code ignores it. While an older *backend* runs, a changed
+  budget amount keeps its old `budget_currency`, and the oldest apps erase the
+  budget on every trip edit, so keep that period short. If budgets were edited
+  meanwhile, their currency needs checking.
+- **Migration: destructive.** `flask db downgrade` past `a4b5c6d7e8f9` drops
+  the column and **permanently deletes every budget currency users have
+  confirmed**. The amounts stay, but upgrading again brings every currency
+  back as NULL (unknown), and owners have to choose again. Only a database
+  backup can restore them. Roll the backend back first; the new one cannot run
+  without the column. Prefer leaving the column in place.
+
 ### Expense tracker
 
-`Trip.budget_amount` and the user's `preferred_currency` drive the in-app
-Expense tracker. No server config is required. Expense rows are RLS-protected
+`Trip.budget_amount` and `Trip.budget_currency` drive the in-app Expense
+tracker. No server config is required. Expense rows are RLS-protected
 and owned by the trip's owner.
 
 ---

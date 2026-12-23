@@ -87,7 +87,7 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
   /// save sends the whole trip, so none may start meanwhile.
   bool _isSavingBudget = false;
 
-  Future<void> _trackBudgetSave(Future<double?> save) async {
+  Future<void> _trackBudgetSave(Future<BudgetChange?> save) async {
     setState(() => _isSavingBudget = true);
     final saved = await save;
     if (!mounted) return;
@@ -96,7 +96,7 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
       _isSavingBudget = false;
       // Otherwise the next edit would send the old budget back.
       if (saved != null) {
-        _applyMutationResult(_trip.withBudgetAmount(saved));
+        _applyMutationResult(_trip.withBudget(saved.budget));
       }
     });
 
@@ -963,9 +963,11 @@ class _TripDetailsScreenState extends State<TripDetailsScreen> {
                 budget: budget,
                 travelStyle: travelStyle,
                 interests: selectedInterests.toList(),
-                // The backend stores exactly what it receives, so leaving
-                // this out erased the expense tracker's budget on each edit.
+                // Carried along unchanged. The backend only updates the
+                // budget when a save is marked as changing it, which edits
+                // made here are not.
                 budgetAmount: _trip.budgetAmount,
+                budgetCurrency: _trip.budgetCurrency,
                 itinerary: _trip.itinerary,
                 estimatedCost: _trip.estimatedCost,
                 createdAt: _trip.createdAt,

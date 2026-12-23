@@ -240,6 +240,7 @@ class TestBudgetAmount:
                 "travelers": 2,
                 "budget": "moderate",
                 "budgetAmount": 1500.00,
+                "budgetCurrency": "EUR",
                 "travelStyle": "balanced",
                 "interests": ["food", "culture"],
             },

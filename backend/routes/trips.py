@@ -72,6 +72,7 @@ def _parse_trip_payload(data):
     travel_style = data.get("travelStyle")
     interests = data.get("interests", [])
     budget_amount = data.get("budgetAmount")
+    budget_currency = data.get("budgetCurrency")
 
     if not destination or not str(destination).strip():
         raise ClientValidationError("Destination is required.")
@@ -143,6 +144,21 @@ def _parse_trip_payload(data):
                 "Budget amount must be a positive number."
             ) from None
 
+    if budget_currency is not None:
+        if isinstance(budget_currency, str):
+            budget_currency = budget_currency.strip().upper()
+        if (
+            not isinstance(budget_currency, str)
+            or budget_currency not in VALID_CURRENCIES
+        ):
+            raise ClientValidationError("Budget currency is invalid.")
+
+    budget_changed = data.get("budgetChanged")
+    if "budgetChanged" in data and not isinstance(budget_changed, bool):
+        raise ClientValidationError("Budget change marker is invalid.")
+    if budget_changed and budget_amount is not None and budget_currency is None:
+        raise ClientValidationError("Budget currency is required.")
+
     try:
         start_date_obj = date.fromisoformat(start_date[:10])
         end_date_obj = date.fromisoformat(end_date[:10])
@@ -165,9 +181,65 @@ def _parse_trip_payload(data):
         "travelers": travelers,
         "budget": budget,
         "budget_amount": budget_amount,
+        "budget_currency": budget_currency,
+        # Older apps never send the field; newer ones send null for a budget
+        # whose currency they do not know.
+        "budget_currency_sent": "budgetCurrency" in data,
+        # True: the user set or removed the budget. False: they edited
+        # something else. None: an older app that does not say.
+        "budget_changed": budget_changed,
         "travel_style": travel_style,
         "interests": [str(i).strip() for i in interests],
     }
+
+
+def _new_budget_currency(payload, account_currency):
+    """Currency of the budget a new trip is created with.
+
+    Older apps (no ``budgetCurrency`` field) label the amount field with the
+    account's preferred currency, so that is what their user entered. An
+    explicit null means the app itself does not know: never guess then.
+    """
+    if payload["budget_amount"] is None:
+        return None
+    if payload["budget_currency"] is not None or payload["budget_currency_sent"]:
+        return payload["budget_currency"]
+    return account_currency
+
+
+def _apply_budget(trip, payload):
+    """Update the trip's budget, but only if this request really changes it.
+
+    Every trip save carries the budget the app last saw, which may be out of
+    date. Current apps say with ``budgetChanged`` whether the user changed
+    it. Without that marker the request comes from an older app:
+
+    * no amount: keep the budget. The oldest apps send an empty amount with
+      every edit, and none of them can remove a budget;
+    * the stored amount: nothing changed;
+    * another amount, also where there is no budget: a new value or an
+      outdated copy, e.g. of a removed budget. Its currency cannot be told,
+      so it is unknown, never the account's.
+    """
+    amount = payload["budget_amount"]
+    currency = payload["budget_currency"]
+
+    if payload["budget_changed"] is False:
+        return
+
+    if payload["budget_changed"] is None:
+        if amount is None:
+            return
+        if currency is None and amount == trip.budget_amount:
+            return
+
+    trip.budget_amount = amount
+    trip.budget_currency = None if amount is None else currency
+    # Always write both. SQLAlchemy only sends changed columns, so two
+    # overlapping saves could otherwise combine one's amount with the
+    # other's currency.
+    flag_modified(trip, "budget_amount")
+    flag_modified(trip, "budget_currency")
 
 
 def _get_user_preferences(user_id):
@@ -283,6 +355,9 @@ def trip_to_dict(trip):
             else None
         ),
 
+        # null next to an amount: the currency is unknown.
+        "budgetCurrency": trip.budget_currency,
+
         "travelStyle": trip.travel_style,
 
         "interests": trip.interests or [],
@@ -299,14 +374,19 @@ def trip_to_dict(trip):
     }
 
 
-def _commit_trip(trip):
+def _commit_trip(trip, reload_budget=False):
     """Commit the session and return the trip's JSON form.
+
+    ``reload_budget`` re-reads the budget first: another device may have
+    changed it since this request loaded the trip, e.g. during an AI call.
 
     Serialized after the flush (id and defaults are set) but before the
     commit: committing expires the object, so reading it afterwards would
     fetch the whole row, itinerary included, a second time.
     """
     db.session.flush()
+    if reload_budget:
+        db.session.refresh(trip, ["budget_amount", "budget_currency"])
     data = trip_to_dict(trip)
     db.session.commit()
     return data
@@ -355,6 +435,7 @@ def generate_trip():
     # --------------------------------------------------------
 
     preferred_language, preferred_currency = _get_user_preferences(user_id)
+    budget_currency = _new_budget_currency(payload, preferred_currency)
 
     # The client can override the saved account preferences for this
     # request (used when the app re-syncs after a preference change).
@@ -497,6 +578,8 @@ def generate_trip():
             budget=payload["budget"],
 
             budget_amount=payload["budget_amount"],
+
+            budget_currency=budget_currency,
 
             travel_style=payload["travel_style"],
 
@@ -777,25 +860,32 @@ def update_trip(trip_id):
         ):
             invalidate_trip_weather(trip_id)
 
-        trip.destination = payload["destination"]
-        trip.start_date = payload["start_date_obj"]
-        trip.end_date = payload["end_date_obj"]
-        trip.travelers = payload["travelers"]
-        trip.budget = payload["budget"]
-        trip.budget_amount = payload["budget_amount"]
-        trip.travel_style = payload["travel_style"]
-        trip.interests = payload["interests"]
-        trip.estimated_cost = cost
-
+        # Before the trip is modified: any query during the AI call would
+        # flush the changes and lock the row, making another device's save
+        # wait for the AI.
+        itinerary = None
         if dates_changed:
-            trip.itinerary = _build_itinerary(
+            itinerary = _build_itinerary(
                 payload,
                 language=preferred_language,
                 trip_id=trip_id,
                 deadline=time.monotonic() + GENERATION_BUDGET_SECONDS,
             )
 
-        trip_data = _commit_trip(trip)
+        trip.destination = payload["destination"]
+        trip.start_date = payload["start_date_obj"]
+        trip.end_date = payload["end_date_obj"]
+        trip.travelers = payload["travelers"]
+        trip.budget = payload["budget"]
+        _apply_budget(trip, payload)
+        trip.travel_style = payload["travel_style"]
+        trip.interests = payload["interests"]
+        trip.estimated_cost = cost
+
+        if dates_changed:
+            trip.itinerary = itinerary
+
+        trip_data = _commit_trip(trip, reload_budget=True)
 
         return jsonify({
             "success": True,
@@ -870,7 +960,7 @@ def regenerate_trip_itinerary(trip_id):
             deadline=time.monotonic() + GENERATION_BUDGET_SECONDS,
         )
 
-        trip_data = _commit_trip(trip)
+        trip_data = _commit_trip(trip, reload_budget=True)
 
         return jsonify({
             "success": True,
@@ -1096,7 +1186,7 @@ def swap_activity(trip_id):
         )
         flag_modified(trip, "estimated_cost")
 
-        trip_data = _commit_trip(trip)
+        trip_data = _commit_trip(trip, reload_budget=True)
 
         return jsonify({
             "success": True,

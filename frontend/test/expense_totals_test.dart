@@ -15,7 +15,7 @@ import 'package:frontend/screens/expenses/expense_tracker_screen.dart';
 
 import 'support/probe_harness.dart';
 
-/// Expense totals when expenses, the budget and the display use different
+/// Expense totals when expenses, the budget and the account use different
 /// currencies. Mocked backend only.
 void main() {
   // Units per 1 USD.
@@ -67,6 +67,7 @@ void main() {
           return reply({
             'budgetAmount': budget,
             'budgetCurrency': budgetCurrency,
+            'budgetCurrencyKnown': true,
             'expenses': server,
           });
         }
@@ -160,13 +161,14 @@ void main() {
     });
   });
 
-  testWidgets('2. shown in USD, the USD expense keeps its own amount',
+  testWidgets('2. on a USD account, a EUR budget and its totals stay in EUR',
       (tester) async {
     await run(tester, () async {
-      expect(find.text(r'$10678.06'), findsOneWidget);
+      expect(find.text('€10000.00'), findsOneWidget);
       expectSummary(tester,
-          total: r'$5000.00', remaining: r'$5678.06', percent: 47);
-      expect(categories(tester), [r'Other  $5000.00']);
+          total: '€4682.50', remaining: '€5317.50', percent: 47);
+      expect(categories(tester), ['Other  €4682.50']);
+      expect(find.textContaining(r'$'), findsNothing);
     }, display: 'USD');
   });
 
@@ -211,7 +213,7 @@ void main() {
       expectNoTotals();
       // The budget and the expense, in its own currency, stay visible.
       expect(find.text('€10000.00'), findsOneWidget);
-      expect(find.text('€5000.00 USD'), findsOneWidget);
+      expect(find.text(r'$5000.00'), findsOneWidget);
 
       rates = fullRates;
       await AppPreferences.instance.ensureRates(force: true);
